@@ -38,6 +38,10 @@ pub enum VdfError {
     Allocation(#[from] std::collections::TryReserveError),
     #[error("invalid v42 shard: {0}")]
     InvalidShard(&'static str),
+    #[error("invalid monolithic AppInfo: {0}")]
+    InvalidMonolithic(&'static str),
+    #[error("duplicate AppID {appid} in monolithic AppInfo")]
+    DuplicateAppId { appid: u32 },
     #[error("shard header CRC-32 mismatch")]
     HeaderCrcMismatch,
     #[error("shard index and strings CRC-32 mismatch")]

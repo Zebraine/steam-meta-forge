@@ -34,6 +34,10 @@ impl V42Store {
         self.dir.join(shard_filename(shard))
     }
 
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn load_shard(&self, shard: u8) -> Result<Shard, VdfError> {
         let loaded = Shard::from_bytes(&fs::read(self.shard_path(shard))?)?;
         loaded.header().check_shard(shard)?;

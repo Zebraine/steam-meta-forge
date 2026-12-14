@@ -1,12 +1,17 @@
 use std::{borrow::Cow, collections::HashMap, str};
 
 use serde::{Deserialize, Serialize};
+use sha1::{Digest, Sha1};
 
 use crate::{VdfError, error::size32, reader::Reader};
 
 pub const MAX_DEPTH: usize = 128;
 const END: u8 = 0x08;
 const ALT_END: u8 = 0x0B;
+
+pub(crate) fn sha1(bytes: &[u8]) -> [u8; 20] {
+    Sha1::digest(bytes).into()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyEncoding {

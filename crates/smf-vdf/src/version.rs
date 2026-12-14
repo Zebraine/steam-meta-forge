@@ -1,5 +1,5 @@
 use std::{
-    fs::File,
+    fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
 };
@@ -40,20 +40,46 @@ pub enum AppInfoSource {
 }
 
 pub fn detect_appinfo_source(path: &Path) -> Result<AppInfoSource, VdfError> {
-    if path.is_dir() {
-        for dir in [path.to_owned(), path.join("appinfo")] {
-            if dir.join("appinfo_00.vdf").is_file() {
-                return Ok(AppInfoSource::V42ShardDir(dir));
-            }
-        }
-        let file = path.join("appinfo.vdf");
-        if !file.is_file() {
-            return Err(VdfError::SourceNotFound(path.to_owned()));
-        }
-        detect_file(&file)
-    } else {
-        detect_file(path)
+    if !path.is_dir() {
+        return detect_file(path);
     }
+    // Check all shard locations before falling back to a legacy cache file.
+    let cache = path.join("appcache");
+    for dir in [path.to_owned(), path.join("appinfo"), cache.join("appinfo")] {
+        if dir.is_dir() && has_shards(&dir)? {
+            return Ok(AppInfoSource::V42ShardDir(dir));
+        }
+    }
+    for file in [path.join("appinfo.vdf"), cache.join("appinfo.vdf")] {
+        if file.is_file() {
+            return detect_file(&file);
+        }
+    }
+    Err(VdfError::SourceNotFound(path.to_owned()))
+}
+
+fn has_shards(dir: &Path) -> Result<bool, VdfError> {
+    if dir.join("appinfo_00.vdf").is_file() {
+        return Ok(true);
+    }
+    // Sparse stores may contain only nonzero shards.
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(index) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix("appinfo_"))
+            .and_then(|s| s.strip_suffix(".vdf"))
+            && index.len() == 2
+            && index
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && entry.path().is_file()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn detect_file(path: &Path) -> Result<AppInfoSource, VdfError> {

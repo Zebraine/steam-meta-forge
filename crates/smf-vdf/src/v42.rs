@@ -4,11 +4,10 @@ mod store;
 use std::{borrow::Cow, str};
 
 use serde::Serialize;
-use sha1::{Digest, Sha1};
 
 use crate::{
     KeyEncoding, VdfError, VdfMap,
-    binary::{self, Encoder},
+    binary::{self, Encoder, sha1},
     reader::Reader,
 };
 pub use layout::ShardHeader;
@@ -33,6 +32,19 @@ pub fn shard_filename(shard: u8) -> String {
 pub enum AppPayload {
     Raw(Vec<u8>),
     Modified(VdfMap),
+}
+
+impl AppPayload {
+    pub(crate) fn decode(
+        &self,
+        encoding: KeyEncoding,
+        strings: &[String],
+    ) -> Result<Cow<'_, VdfMap>, VdfError> {
+        match self {
+            Self::Raw(bytes) => binary::decode(bytes, encoding, strings).map(Cow::Owned),
+            Self::Modified(map) => Ok(Cow::Borrowed(map)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,13 +100,8 @@ impl ShardAppEntry {
         }
     }
 
-    fn decode(&self, strings: &[String]) -> Result<Cow<'_, VdfMap>, VdfError> {
-        match &self.payload {
-            AppPayload::Raw(bytes) => {
-                binary::decode(bytes, KeyEncoding::StringTable, strings).map(Cow::Owned)
-            }
-            AppPayload::Modified(map) => Ok(Cow::Borrowed(map)),
-        }
+    pub(crate) fn decode(&self, strings: &[String]) -> Result<Cow<'_, VdfMap>, VdfError> {
+        self.payload.decode(KeyEncoding::StringTable, strings)
     }
 }
 
@@ -225,8 +232,4 @@ impl Shard {
         self.header
             .assemble(&apps, original_keys, &encoder.new_keys)
     }
-}
-
-fn sha1(bytes: &[u8]) -> [u8; SHA1_SIZE] {
-    Sha1::digest(bytes).into()
 }

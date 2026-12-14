@@ -1,4 +1,5 @@
 mod binary;
+mod monolithic;
 mod shard;
 mod store;
 
