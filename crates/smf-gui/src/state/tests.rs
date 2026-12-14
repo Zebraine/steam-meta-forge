@@ -233,6 +233,22 @@ fn show_hidden_updates_counts_types_and_selection_and_clears_obsolete_filters() 
 }
 
 #[test]
+fn sidebar_ranges_use_filtered_order_and_clip_after_a_query_change() {
+    let (_temp, options) = fixture();
+    let mut state = loaded(options);
+    let range_ids = |state: &GuiState, range| {
+        state
+            .filtered_range(range)
+            .map(|e| e.appid)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(range_ids(&state, 1..3), [87, 142]);
+    state.set_query("alpha");
+    assert_eq!(range_ids(&state, 0..3), [286]);
+    assert!(range_ids(&state, 2..3).is_empty());
+}
+
+#[test]
 fn query_type_installation_and_sort_compose_and_clear_selection() {
     let (_temp, options) = fixture();
     let mut state = loaded(options);

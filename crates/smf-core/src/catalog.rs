@@ -57,6 +57,10 @@ pub struct AppCatalogEntry {
     official_icon_path: Option<PathBuf>,
     #[serde(skip)]
     icon_hash: Option<String>,
+    #[serde(skip)]
+    search_text: String,
+    #[serde(skip)]
+    sort_name: String,
     pub installed: bool,
     pub size_on_disk: Option<u64>,
     pub patch_state: PatchState,
@@ -101,18 +105,23 @@ impl AppCatalogEntry {
         self.localized_name.as_deref().or(self.name.as_deref())
     }
 
+    fn cache_search_keys(&mut self) {
+        // VDF strings cannot contain NUL, so a match cannot span adjacent fields.
+        self.search_text = [
+            &self.appid.to_string(),
+            self.name.as_deref().unwrap_or_default(),
+            self.localized_name.as_deref().unwrap_or_default(),
+            self.sort_as.as_deref().unwrap_or_default(),
+            self.developer.as_deref().unwrap_or_default(),
+            self.publisher.as_deref().unwrap_or_default(),
+        ]
+        .join("\0")
+        .to_lowercase();
+        self.sort_name = self.display_name().unwrap_or_default().to_lowercase();
+    }
+
     fn matches_query(&self, query: &str) -> bool {
-        self.appid.to_string().contains(query)
-            || [
-                &self.name,
-                &self.localized_name,
-                &self.sort_as,
-                &self.developer,
-                &self.publisher,
-            ]
-            .into_iter()
-            .flatten()
-            .any(|s| s.to_lowercase().contains(query))
+        !query.contains('\0') && self.search_text.contains(query)
     }
 }
 
@@ -170,15 +179,28 @@ impl AppCatalog {
         librarycache_dir: Option<&Path>,
         preferred_langs: &[&str],
     ) -> Result<Self, CoreError> {
+        Self::load_store_with_context(
+            store,
+            patches,
+            library,
+            librarycache_dir,
+            preferred_langs,
+            None,
+            None,
+        )
+    }
+
+    pub fn load_store_with_context(
+        store: &AppInfoStore,
+        patches: &PatchSet,
+        library: Option<&SteamLibraryIndex>,
+        librarycache_dir: Option<&Path>,
+        preferred_langs: &[&str],
+        artwork_store: Option<ManagedArtworkStore>,
+        grid_dir: Option<PathBuf>,
+    ) -> Result<Self, CoreError> {
         patches.validate()?;
-        let mut entries = Vec::new();
-        let mut dlcs_by_parent = BTreeMap::<u32, BTreeSet<u32>>::new();
-        let mut add_dlc = |parent, dlc| {
-            if parent != dlc {
-                dlcs_by_parent.entry(parent).or_default().insert(dlc);
-            }
-        };
-        store.for_each_app(|context, vdf| {
+        let projected = store.map_apps_parallel(|context, vdf| {
             let appid = context.info.appid;
             // Project only list fields. Full launch entries and artwork belong to detail.
             let common = vdf
@@ -187,18 +209,6 @@ impl AppCatalog {
             let text = |key| common?.get(key)?.as_str();
             let app_type = text("type");
             let links = dlc_links(&vdf);
-            // A parent alone can also identify a demo, config or soundtrack.
-            if let Some(parent) = links.parent_appid
-                && match app_type {
-                    Some(kind) => kind.eq_ignore_ascii_case("dlc"),
-                    None => links.dlc_for_appid == Some(parent),
-                }
-            {
-                add_dlc(parent, appid);
-            }
-            for dlc in links.list_of_dlc {
-                add_dlc(appid, dlc);
-            }
             let names = common
                 .and_then(|m| m.get("name_localized"))
                 .and_then(VdfValue::as_map);
@@ -231,6 +241,8 @@ impl AppCatalog {
                 icon_path: official_icon_path.clone(),
                 official_icon_path,
                 icon_hash: icon_hash.map(str::to_owned),
+                search_text: String::new(),
+                sort_name: String::new(),
                 installed: size_on_disk.is_some(),
                 size_on_disk,
                 patch_state: PatchState::None,
@@ -243,18 +255,42 @@ impl AppCatalog {
                         .iter()
                         .any(|t| kind.eq_ignore_ascii_case(t))
                 });
-            entries.push(entry);
-            Ok(())
+            entry.cache_search_keys();
+            Ok((entry, links))
         })?;
+
+        let mut entries = Vec::with_capacity(projected.len());
+        let mut dlcs_by_parent = BTreeMap::<u32, BTreeSet<u32>>::new();
+        let mut add_dlc = |parent, dlc| {
+            if parent != dlc {
+                dlcs_by_parent.entry(parent).or_default().insert(dlc);
+            }
+        };
+        let mut launchable_count = 0;
+        for (entry, links) in projected {
+            // A parent alone can also identify a demo, config or soundtrack.
+            if let Some(parent) = links.parent_appid
+                && match entry.app_type.as_deref() {
+                    Some(kind) => kind.eq_ignore_ascii_case("dlc"),
+                    None => links.dlc_for_appid == Some(parent),
+                }
+            {
+                add_dlc(parent, entry.appid);
+            }
+            for dlc in links.list_of_dlc {
+                add_dlc(entry.appid, dlc);
+            }
+            launchable_count += usize::from(entry.launchable);
+            entries.push(entry);
+        }
         entries.sort_unstable_by_key(|e| e.appid);
-        let launchable_count = entries.iter().filter(|e| e.launchable).count();
         let mut catalog = Self {
             entries,
             dlcs_by_parent,
             launchable_count,
-            grid_dir: None,
+            grid_dir,
             librarycache_dir: librarycache_dir.map(Path::to_owned),
-            artwork_store: None,
+            artwork_store,
         };
         catalog.refresh_patch_states(patches);
         Ok(catalog)
@@ -301,16 +337,24 @@ impl AppCatalog {
     }
 
     pub fn filter(&self, filter: &CatalogFilter) -> Vec<&AppCatalogEntry> {
+        self.filter_indices(filter)
+            .into_iter()
+            .map(|i| &self.entries[i])
+            .collect()
+    }
+
+    pub fn filter_indices(&self, filter: &CatalogFilter) -> Vec<usize> {
         let query = filter
             .query
             .as_deref()
             .map(str::trim)
             .filter(|q| !q.is_empty())
             .map(str::to_lowercase);
-        let mut entries: Vec<_> = self
+        let mut indices: Vec<_> = self
             .entries
             .iter()
-            .filter(|e| {
+            .enumerate()
+            .filter(|(_, e)| {
                 (!filter.launchable_only || e.launchable)
                     && (!filter.installed_only || e.installed)
                     && (!filter.modified_only || e.patch_state != PatchState::None)
@@ -321,20 +365,21 @@ impl AppCatalog {
                     })
                     && query.as_ref().is_none_or(|q| e.matches_query(q))
             })
+            .map(|(i, _)| i)
             .collect();
         // Stable sorts retain AppID order within each group.
         match filter.sort_by {
             CatalogSort::AppIdAsc => {}
-            CatalogSort::NameAsc => entries.sort_by_cached_key(|e| {
-                let name = e.display_name();
-                (name.is_none(), name.unwrap_or_default().to_lowercase())
+            CatalogSort::NameAsc => indices.sort_by_key(|&i| {
+                let entry = &self.entries[i];
+                (entry.display_name().is_none(), entry.sort_name.as_str())
             }),
             CatalogSort::ModifiedFirst => {
-                entries.sort_by_key(|e| e.patch_state == PatchState::None)
+                indices.sort_by_key(|&i| self.entries[i].patch_state == PatchState::None)
             }
-            CatalogSort::InstalledFirst => entries.sort_by_key(|e| !e.installed),
+            CatalogSort::InstalledFirst => indices.sort_by_key(|&i| !self.entries[i].installed),
         }
-        entries
+        indices
     }
 
     pub fn set_artwork_context(

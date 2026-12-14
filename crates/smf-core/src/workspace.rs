@@ -80,18 +80,21 @@ impl SmfWorkspace {
     }
 
     pub fn load_catalog(&self, patches: &PatchSet) -> Result<AppCatalog, CoreError> {
-        let mut catalog = AppCatalog::load_store(
+        // Patch and AppInfo errors take precedence over account lookup errors.
+        let (grid_dir, account_status) = match self.active_account() {
+            Ok(account) => (account.map(|a| a.grid_dir), Ok(())),
+            Err(err) => (None, Err(err)),
+        };
+        let catalog = AppCatalog::load_store_with_context(
             &self.store,
             patches,
             Some(&self.library),
             Some(&self.installation.librarycache_dir),
             &self.languages(),
+            Some(self.profiles.artwork_store()),
+            grid_dir,
         )?;
-        catalog.set_artwork_context(
-            self.profiles.artwork_store(),
-            self.active_account()?.map(|a| a.grid_dir),
-            patches,
-        );
+        account_status?;
         Ok(catalog)
     }
 

@@ -1,5 +1,5 @@
 use crate::i18n::Strings;
-use std::{collections::BTreeSet, sync::Arc};
+use std::{collections::BTreeSet, ops::Range, sync::Arc};
 
 use smf_core::{
     AppCatalog, AppCatalogEntry, AppDetail, AppInfoVersion, ApplyPlan, ArtworkPreview,
@@ -379,31 +379,39 @@ impl GuiState {
     }
 
     pub fn filtered_entries(&self) -> impl ExactSizeIterator<Item = &AppCatalogEntry> {
+        self.filtered_range(0..self.filtered.len())
+    }
+
+    pub fn filtered_range(
+        &self,
+        range: Range<usize>,
+    ) -> impl ExactSizeIterator<Item = &AppCatalogEntry> {
         let entries = self
             .library
             .as_ref()
             .map_or(&[][..], |l| l.catalog.entries());
-        self.filtered.iter().map(move |&i| &entries[i])
+        let end = range.end.min(self.filtered.len());
+        self.filtered[range.start.min(end)..end]
+            .iter()
+            .map(move |&i| &entries[i])
     }
 
     fn refilter(&mut self, prefer_installed: bool) {
         let Some(library) = &self.library else { return };
-        let entries = library.catalog.entries();
-        let matches = library.catalog.filter(&self.filter);
-        self.filtered.clear();
-        self.filtered.extend(matches.iter().map(|entry| {
-            entries
-                .binary_search_by_key(&entry.appid, |e| e.appid)
-                .expect("filtered entry belongs to catalog")
-        }));
-
-        if matches.iter().any(|e| Some(e.appid) == self.selected_appid) {
+        self.filtered = library.catalog.filter_indices(&self.filter);
+        if self
+            .selected_appid
+            .is_some_and(|id| self.filtered_entries().any(|e| e.appid == id))
+        {
             return;
         }
-        self.selected_appid = matches
-            .iter()
-            .find(|e| prefer_installed && e.installed)
-            .or(matches.first())
+        let preferred = if prefer_installed {
+            self.filtered_entries().find(|e| e.installed)
+        } else {
+            None
+        };
+        self.selected_appid = preferred
+            .or_else(|| self.filtered_entries().next())
             .map(|e| e.appid);
         self.selected_detail = None;
         self.detail_error = None;

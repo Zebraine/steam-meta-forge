@@ -13,6 +13,15 @@ pub struct AppInfoEntryContext {
     pub shard: Option<u8>,
 }
 
+impl AppInfoEntryContext {
+    fn in_shard(info: AppEntryInfo, index: u8) -> Self {
+        Self {
+            info,
+            shard: Some(index),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum AppInfoStore {
     V42(V42Store),
@@ -92,16 +101,9 @@ impl AppInfoStore {
     ) -> Result<(), VdfError> {
         match self {
             Self::V42(store) => {
-                for index in store.list_shards_present() {
-                    let shard = store.load_shard(index)?;
-                    for entry in shard.entries() {
-                        let context = AppInfoEntryContext {
-                            info: entry.info(),
-                            shard: Some(index),
-                        };
-                        f(context, entry.decode(shard.string_table())?.into_owned())?;
-                    }
-                }
+                store.for_each_in_range(0..=u8::MAX, |info, index, map| {
+                    f(AppInfoEntryContext::in_shard(info, index), map)
+                })?;
             }
             Self::Monolithic(store) => {
                 let source = store.load()?;
@@ -115,5 +117,25 @@ impl AppInfoStore {
             }
         }
         Ok(())
+    }
+
+    pub fn map_apps_parallel<T, F>(&self, map_app: F) -> Result<Vec<T>, VdfError>
+    where
+        T: Send,
+        F: Fn(AppInfoEntryContext, VdfMap) -> Result<T, VdfError> + Sync,
+    {
+        match self {
+            Self::V42(store) => store.map_apps_parallel(|info, index, map| {
+                map_app(AppInfoEntryContext::in_shard(info, index), map)
+            }),
+            Self::Monolithic(_) => {
+                let mut apps = Vec::new();
+                self.for_each_app(|context, map| {
+                    apps.push(map_app(context, map)?);
+                    Ok(())
+                })?;
+                Ok(apps)
+            }
+        }
     }
 }

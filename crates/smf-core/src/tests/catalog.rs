@@ -135,6 +135,28 @@ fn catalog_joins_metadata_installation_and_patches_without_changing_raw_fields()
     assert_eq!(row.size_on_disk, Some(5678901234));
     assert_eq!(row.patch_state, PatchState::Enabled);
     assert_eq!(row.patch_op_count, 2);
+    assert_eq!(
+        serde_json::to_value(row).unwrap(),
+        serde_json::json!({
+            "appid": 286,
+            "shard": 0,
+            "name": "Original",
+            "localized_name": "Alpha",
+            "sort_as": "Alternate",
+            "app_type": "Game",
+            "parent_appid": null,
+            "has_launch_entries": false,
+            "launchable": false,
+            "developer": "Über Studio",
+            "publisher": "Press",
+            "oslist": "linux,windows",
+            "icon_path": row.icon_path,
+            "installed": true,
+            "size_on_disk": 5678901234_u64,
+            "patch_state": "Enabled",
+            "patch_op_count": 2,
+        })
+    );
     assert_eq!(catalog.distinct_app_types(), ["Game", "Tool"]);
 
     let bare = AppCatalog::load(&store, &PatchSet::default(), None, None, &[]).unwrap();
@@ -153,11 +175,13 @@ fn filters_match_each_search_field_and_compose_with_stable_sorts() {
     let library = SteamLibraryIndex::load_from_file(&install.libraryfolders_vdf).unwrap();
     let catalog = AppCatalog::load(&store, &patches(), Some(&library), None, &["french"]).unwrap();
     let ids = |filter: CatalogFilter| {
-        catalog
-            .filter(&filter)
-            .iter()
-            .map(|e| e.appid)
-            .collect::<Vec<_>>()
+        let indexed = catalog
+            .filter_indices(&filter)
+            .into_iter()
+            .map(|i| &catalog.entries()[i])
+            .collect::<Vec<_>>();
+        assert_eq!(indexed, catalog.filter(&filter));
+        indexed.iter().map(|e| e.appid).collect::<Vec<_>>()
     };
     for q in ["86", "ORig", " alPhA ", "alternate", "ÜBER", "pReSS"] {
         assert_eq!(
@@ -167,6 +191,22 @@ fn filters_match_each_search_field_and_compose_with_stable_sorts() {
             }),
             [286],
             "{q}"
+        );
+    }
+    for q in [
+        "86ori",
+        "originalalpha",
+        "studioPress",
+        "original\0alpha",
+        "\0",
+    ] {
+        assert!(
+            ids(CatalogFilter {
+                query: Some(q.into()),
+                ..Default::default()
+            })
+            .is_empty(),
+            "{q:?}"
         );
     }
     let mut filter = CatalogFilter {
@@ -200,6 +240,17 @@ fn filters_match_each_search_field_and_compose_with_stable_sorts() {
             }),
             expected
         );
+        assert_eq!(
+            ids(CatalogFilter {
+                sort_by,
+                query: Some(" A ".into()),
+                ..Default::default()
+            }),
+            expected
+                .into_iter()
+                .filter(|&id| id != 87)
+                .collect::<Vec<_>>()
+        );
     }
 }
 
@@ -225,6 +276,21 @@ fn named_app(kind: &str) -> VdfMap {
     app.set_path(&["appinfo", "common", "type"], text(kind))
         .unwrap();
     app
+}
+
+#[test]
+fn name_sort_preserves_appid_ties_and_places_missing_names_last() {
+    let mut upper = named_app("Tool");
+    upper.set_path(NAME, text("TITLE")).unwrap();
+    let mut empty = named_app("Game");
+    empty.set_path(NAME, text("")).unwrap();
+    let catalog = launch_catalog(vec![VdfMap::new(), named_app("Game"), upper, empty]);
+    let filter = CatalogFilter {
+        sort_by: CatalogSort::NameAsc,
+        query: Some("  ".into()),
+        ..Default::default()
+    };
+    assert_eq!(catalog.filter_indices(&filter), [3, 1, 2, 0]);
 }
 
 #[test]

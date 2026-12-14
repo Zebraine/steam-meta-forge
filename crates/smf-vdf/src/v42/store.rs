@@ -1,7 +1,9 @@
 use std::{
     fs::{self, File},
     io::{self, Read},
+    ops::RangeInclusive,
     path::{Path, PathBuf},
+    thread,
 };
 
 use crate::{VdfError, VdfMap};
@@ -63,6 +65,71 @@ impl V42Store {
         (0..=u8::MAX)
             .filter(|&i| self.shard_path(i).is_file())
             .collect()
+    }
+
+    pub(crate) fn for_each_in_range(
+        &self,
+        indices: RangeInclusive<u8>,
+        mut visit: impl FnMut(AppEntryInfo, u8, VdfMap) -> Result<(), VdfError>,
+    ) -> Result<(), VdfError> {
+        for index in indices {
+            let shard = match self.load_shard(index) {
+                Err(VdfError::Io(err)) if err.kind() == io::ErrorKind::NotFound => continue,
+                result => result?,
+            };
+            for entry in shard.entries() {
+                let map = entry.decode(shard.string_table())?.into_owned();
+                visit(entry.info(), index, map)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn map_apps_parallel<T, F>(&self, map_app: F) -> Result<Vec<T>, VdfError>
+    where
+        T: Send,
+        F: Fn(AppEntryInfo, u8, VdfMap) -> Result<T, VdfError> + Sync,
+    {
+        let workers = thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, 8);
+        let scan = |indices| -> Result<_, VdfError> {
+            let mut apps = Vec::new();
+            self.for_each_in_range(indices, |info, index, map| {
+                apps.push(map_app(info, index, map)?);
+                Ok(())
+            })?;
+            Ok(apps)
+        };
+        if workers == 1 {
+            return scan(0..=u8::MAX);
+        }
+
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for i in 0..workers {
+                let first = (i * 256 / workers) as u8;
+                let last = ((i + 1) * 256 / workers - 1) as u8;
+                let handle =
+                    thread::Builder::new().spawn_scoped(scope, move || scan(first..=last))?;
+                handles.push(handle);
+            }
+
+            // Join in shard order so both the output and the first error match a serial scan.
+            let mut batches = Vec::with_capacity(workers);
+            for handle in handles {
+                let batch = handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+                batches.push(batch);
+            }
+            let mut apps = Vec::with_capacity(batches.iter().map(Vec::len).sum());
+            for batch in batches {
+                apps.extend(batch);
+            }
+            Ok(apps)
+        })
     }
 
     // The catalog fast path reads only the header and the index. Full CRC and

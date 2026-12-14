@@ -89,6 +89,13 @@ fn missing_apps_and_shards_return_none_but_corrupt_data_is_reported() {
             .unwrap();
         assert!(ws.load_app_detail(missing, &patches).unwrap().is_none());
     }
+    let config = ws.installation.root.join("config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("loginusers.vdf"), "broken").unwrap();
+    assert!(matches!(
+        ws.load_catalog(&patches),
+        Err(CoreError::InvalidTextVdf(_))
+    ));
     fs::write(ws.store.v42().unwrap().shard_path(0), []).unwrap();
     assert!(matches!(
         ws.load_app_detail(286, &patches),

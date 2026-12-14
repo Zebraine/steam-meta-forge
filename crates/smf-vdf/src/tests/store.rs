@@ -243,6 +243,10 @@ fn unified_store_reads_and_visits_the_same_apps_across_all_three_versions() {
         assert_eq!(store.location(), path);
         assert_eq!(store.list_app_ids().unwrap(), [286, 3328570]);
         assert!(store.load_app(1).unwrap().is_none());
+        let mut mapped = store
+            .map_apps_parallel(|context, map| Ok((context, map)))
+            .unwrap()
+            .into_iter();
         let mut visited = vec![];
         store
             .for_each_app(|context, map| {
@@ -254,10 +258,14 @@ fn unified_store_reads_and_visits_the_same_apps_across_all_three_versions() {
                 assert_eq!(context.info.access_token, Some(0x0123_4567_89ab_cdef));
                 let name = if id == 286 { "first" } else { "second" };
                 assert_eq!(map.get("name").unwrap().as_str(), Some(name));
+                let (mapped_context, mapped_map) = mapped.next().unwrap();
+                assert_eq!(mapped_context, context);
+                assert_eq!(mapped_map, map);
                 assert_eq!(store.load_app(id)?, Some((context.info, map)));
                 Ok(())
             })
             .unwrap();
+        assert!(mapped.next().is_none());
         assert_eq!(
             visited,
             if sharded {
@@ -274,7 +282,50 @@ fn unified_store_reads_and_visits_the_same_apps_across_all_three_versions() {
         });
         assert!(matches!(result, Err(VdfError::EmptyPath)));
         assert_eq!(calls, 1);
+        assert!(matches!(
+            store.map_apps_parallel::<(), _>(|_, _| Err(VdfError::EmptyPath)),
+            Err(VdfError::EmptyPath)
+        ));
     }
+}
+
+#[test]
+fn parallel_scan_preserves_shard_and_entry_order_and_returns_the_first_error() {
+    let temp = TempDir::new();
+    let shards = V42Store::open(&temp.0).unwrap();
+    for index in [0, 31, 32, 127, 128, 191, 255] {
+        let mut ids = (1..).filter(|&id| shard_index_for_app(id) == index);
+        let apps = [(); 2].map(|_| (ids.next().unwrap(), 16, &[8][..]));
+        fs::write(shards.shard_path(index), fixture(index, &[], &apps)).unwrap();
+    }
+    let store = AppInfoStore::V42(shards.clone());
+    let mut expected = Vec::new();
+    store
+        .for_each_app(|context, map| {
+            expected.push((context, map));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(expected.len(), 14);
+    assert_eq!(
+        store
+            .map_apps_parallel(|context, map| Ok((context, map)))
+            .unwrap(),
+        expected
+    );
+
+    // The later range can fail immediately while an earlier range is still reading.
+    fs::write(shards.shard_path(128), fixture(129, &[], &[])).unwrap();
+    let mut corrupt = fs::read(shards.shard_path(31)).unwrap();
+    *corrupt.last_mut().unwrap() ^= 1;
+    fs::write(shards.shard_path(31), corrupt).unwrap();
+    let scan = || store.map_apps_parallel(|_, _| Ok(()));
+    assert!(matches!(
+        scan(),
+        Err(VdfError::Sha1Mismatch { appid }) if appid == expected[3].0.info.appid
+    ));
+    fs::remove_file(shards.shard_path(31)).unwrap();
+    assert!(matches!(scan(), Err(VdfError::InvalidShard(_))));
 }
 
 #[test]

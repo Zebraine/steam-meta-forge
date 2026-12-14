@@ -173,9 +173,7 @@ impl LibraryBrowser {
                             count,
                             cx.processor(|this, range: Range<usize>, _, cx| {
                                 this.state
-                                    .filtered_entries()
-                                    .skip(range.start)
-                                    .take(range.len())
+                                    .filtered_range(range)
                                     .map(|entry| this.app_row(entry, cx))
                                     .collect::<Vec<_>>()
                             }),
