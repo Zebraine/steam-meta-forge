@@ -15,7 +15,7 @@ pub fn run(ctx: &Context<'_>, command: PatchCommand, out: Output<'_>) -> Result<
     let appid = match command {
         PatchCommand::List => return list(&patches, out),
         PatchCommand::SetMeta { appid, fields } => {
-            set_meta(&mut patches, appid, fields);
+            set_meta(&mut patches, appid, *fields);
             appid
         }
         PatchCommand::Set {
@@ -159,8 +159,6 @@ fn set_meta(patches: &mut PatchSet, appid: u32, fields: MetaFields) {
     for (section, key, value) in [
         ("common", "name", fields.name),
         ("common", "sort_as", fields.sort_as),
-        ("extended", "developer", fields.developer),
-        ("extended", "publisher", fields.publisher),
         ("common", "type", fields.app_type),
         ("common", "oslist", fields.oslist),
         ("config", "installdir", fields.installdir),
@@ -168,6 +166,27 @@ fn set_meta(patches: &mut PatchSet, appid: u32, fields: MetaFields) {
         if let Some(value) = value {
             patches.set_field(appid, ["appinfo", section, key], PatchValue::String(value));
         }
+    }
+    for (role, value) in [
+        ("developer", fields.developer),
+        ("publisher", fields.publisher),
+    ] {
+        if let Some(name) = value {
+            patches.set_company(appid, role, name);
+        }
+    }
+    for (lang, name) in fields.localized_name {
+        patches.set_field(
+            appid,
+            ["appinfo", "common", "name_localized", &lang],
+            PatchValue::String(name),
+        );
+    }
+    for lang in fields.unset_localized_name {
+        patches.remove_field(appid, ["appinfo", "common", "name_localized", &lang]);
+    }
+    for lang in fields.revert_localized_name {
+        patches.revert_field(appid, &["appinfo", "common", "name_localized", &lang]);
     }
     for (key, date) in [
         ("steam_release_date", fields.release_date),

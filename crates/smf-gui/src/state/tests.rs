@@ -533,6 +533,9 @@ fn profile_edits_preview_apply_and_restore_the_exact_original_shard() {
             let mut draft = MetadataDraft::from_detail(app);
             draft.name = "Edited".into();
             draft.publisher = "Custom".into();
+            draft
+                .localized_names
+                .insert("schinese".into(), "新名称".into());
             draft.steam_release_date = "-10".into();
             apply_metadata_draft(&EN, patches, app, &draft)?;
             Ok(())
@@ -563,6 +566,24 @@ fn profile_edits_preview_apply_and_restore_the_exact_original_shard() {
         .unwrap();
     let detail = state.selected_detail.as_ref().unwrap();
     assert_eq!(detail.effective_metadata.name.as_deref(), Some("Edited"));
+    assert_eq!(
+        detail.effective_metadata.localized_names["schinese"],
+        "新名称"
+    );
+    assert!(
+        detail
+            .pending_changes
+            .iter()
+            .any(|change| change.path == ["appinfo", "common", "name_localized"])
+    );
+    assert_eq!(
+        state
+            .filtered_entries()
+            .find(|app| app.appid == 87)
+            .unwrap()
+            .patch_state,
+        PatchState::Enabled
+    );
     assert_eq!(
         detail.effective_metadata.launch_entries[0].executable,
         "start.sh"

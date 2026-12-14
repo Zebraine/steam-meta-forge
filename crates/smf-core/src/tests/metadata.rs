@@ -2,8 +2,89 @@ use smf_vdf::{VdfMap, VdfValue};
 
 use super::text;
 use crate::{
-    AppMetadataView, LaunchEntry, apply_launch_entries, extract_launch_entries, extract_metadata,
+    AppMetadataView, LaunchEntry, apply_association_role, apply_launch_entries,
+    extract_associations, extract_launch_entries, extract_metadata,
 };
+
+const ASSOCIATIONS: &[&str] = &["appinfo", "common", "associations"];
+
+fn association(role: &str, name: &str) -> VdfMap {
+    let mut item = VdfMap::new();
+    item.set("type", text(role));
+    item.set("name", text(name));
+    item
+}
+
+#[test]
+fn association_edits_replace_only_the_role_at_its_first_position() {
+    let mut vdf = VdfMap::new();
+    let mut franchise = association("franchise", "Series");
+    franchise
+        .entries_mut()
+        .push(("name".into(), VdfValue::RawString(vec![255])));
+    let mut publisher = association("publisher", "Pub");
+    publisher
+        .set_path(&["opaque", "id"], VdfValue::Uint64(7))
+        .unwrap();
+    let mut list = VdfMap::new();
+    for (id, entry) in [
+        ("1", franchise.clone()),
+        ("3", association("Developer", "Old")),
+        ("8", publisher.clone()),
+        ("9", association("developer", "Other")),
+    ] {
+        list.set(id, VdfValue::Map(entry));
+    }
+    vdf.set_path(ASSOCIATIONS, VdfValue::Map(list)).unwrap();
+    assert_eq!(extract_associations(&vdf, "developer"), ["Old", "Other"]);
+    assert_eq!(extract_metadata(1, &vdf).developer.as_deref(), Some("Old"));
+    apply_association_role(&mut vdf, "developer", &["A".into(), "".into(), "B".into()]).unwrap();
+    let mut expected = VdfMap::new();
+    expected.set("0", VdfValue::Map(franchise));
+    expected.set("1", VdfValue::Map(association("developer", "A")));
+    expected.set("2", VdfValue::Map(association("developer", "B")));
+    expected.set("3", VdfValue::Map(publisher));
+    assert_eq!(
+        vdf.get_path(ASSOCIATIONS),
+        Some(&VdfValue::Map(expected.clone()))
+    );
+    apply_association_role(&mut vdf, "publisher", &["New".into()]).unwrap();
+    expected.set("3", VdfValue::Map(association("publisher", "New")));
+    assert_eq!(vdf.get_path(ASSOCIATIONS), Some(&VdfValue::Map(expected)));
+    assert_eq!(extract_associations(&vdf, "DEVELOPER"), ["A", "B"]);
+}
+
+#[test]
+fn associations_are_created_appended_and_removed_without_empty_placeholders() {
+    let mut vdf = VdfMap::new();
+    apply_association_role(&mut vdf, "publisher", &[]).unwrap();
+    assert!(vdf.is_empty());
+    apply_association_role(&mut vdf, "developer", &["A".into()]).unwrap();
+    apply_association_role(&mut vdf, "publisher", &["B".into()]).unwrap();
+    assert_eq!(
+        vdf.get_path(&["appinfo", "common", "associations", "1", "name"]),
+        Some(&text("B"))
+    );
+    apply_association_role(&mut vdf, "developer", &[]).unwrap();
+    assert_eq!(
+        vdf.get_path(&["appinfo", "common", "associations", "0", "name"]),
+        Some(&text("B"))
+    );
+    apply_association_role(&mut vdf, "publisher", &[String::new()]).unwrap();
+    assert!(vdf.get_path(ASSOCIATIONS).is_none());
+}
+
+#[test]
+fn invalid_associations_are_rejected_before_editing() {
+    let mut vdf = VdfMap::new();
+    for (role, name) in [("", "Dev"), ("dev\0", "Dev"), ("developer", "D\0ev")] {
+        assert!(apply_association_role(&mut vdf, role, &[name.into()]).is_err());
+        assert!(vdf.is_empty());
+    }
+    vdf.set_path(ASSOCIATIONS, text("unknown")).unwrap();
+    assert!(apply_association_role(&mut vdf, "publisher", &["Pub".into()]).is_err());
+    assert_eq!(vdf.get_path(ASSOCIATIONS), Some(&text("unknown")));
+}
 
 #[test]
 fn common_fields_dates_and_company_fallbacks() {

@@ -12,7 +12,7 @@ use crate::{
 };
 
 impl LibraryBrowser {
-    fn card(&self, name: IconName, title: impl Into<SharedString>) -> Div {
+    pub(super) fn card(&self, name: IconName, title: impl Into<SharedString>) -> Div {
         let p = self.palette;
         v_flex()
             .flex_shrink_0()

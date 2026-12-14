@@ -6,6 +6,7 @@ use smf_vdf::{VdfMap, VdfValue};
 use crate::CoreError;
 
 const LAUNCH_PATH: &[&str] = &["appinfo", "config", "launch"];
+const ASSOCIATIONS_PATH: &[&str] = &["appinfo", "common", "associations"];
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct LaunchEntry {
@@ -43,25 +44,75 @@ pub struct AppMetadataView {
     pub launch_entries: Vec<LaunchEntry>,
 }
 
+fn has_role(item: &VdfValue, role: &str) -> bool {
+    item.as_map()
+        .and_then(|map| map.get("type"))
+        .and_then(VdfValue::as_str)
+        .is_some_and(|kind| kind.eq_ignore_ascii_case(role))
+}
+
+fn association_names<'a>(vdf: &'a VdfMap, role: &str) -> impl Iterator<Item = &'a str> {
+    vdf.get_path(ASSOCIATIONS_PATH)
+        .and_then(VdfValue::as_map)
+        .into_iter()
+        .flat_map(VdfMap::entries)
+        .filter(move |(_, item)| has_role(item, role))
+        .filter_map(|(_, item)| item.as_map()?.get("name")?.as_str())
+}
+
+pub fn extract_associations(vdf: &VdfMap, role: &str) -> Vec<String> {
+    association_names(vdf, role).map(str::to_owned).collect()
+}
+
+pub fn apply_association_role(
+    vdf: &mut VdfMap,
+    role: &str,
+    names: &[String],
+) -> Result<(), CoreError> {
+    if role.is_empty() || role.contains('\0') || names.iter().any(|name| name.contains('\0')) {
+        return Err(CoreError::InvalidPatch(
+            "invalid association role or name".into(),
+        ));
+    }
+    if vdf.get_path(ASSOCIATIONS_PATH).is_none() {
+        if names.iter().all(String::is_empty) {
+            return Ok(());
+        }
+        vdf.set_path(ASSOCIATIONS_PATH, VdfValue::Map(VdfMap::new()))?;
+    }
+    let Some(VdfValue::Map(associations)) = vdf.get_path_mut(ASSOCIATIONS_PATH) else {
+        return Err(CoreError::InvalidPatch(
+            "expected an associations map".into(),
+        ));
+    };
+    let replacements = names.iter().filter(|name| !name.is_empty()).map(|name| {
+        let mut item = VdfMap::new();
+        item.set("type", VdfValue::String(role.into()));
+        item.set("name", VdfValue::String(name.clone()));
+        (String::new(), VdfValue::Map(item))
+    });
+    // Keep the other entries intact, including duplicate keys and opaque values.
+    let entries = associations.entries_mut();
+    let first = entries
+        .iter()
+        .position(|(_, item)| has_role(item, role))
+        .unwrap_or(entries.len());
+    entries.retain(|(_, item)| !has_role(item, role));
+    entries.splice(first..first, replacements);
+    for (index, (key, _)) in entries.iter_mut().enumerate() {
+        *key = index.to_string();
+    }
+    if entries.is_empty() {
+        vdf.remove_path(ASSOCIATIONS_PATH);
+    }
+    Ok(())
+}
+
 pub(crate) fn company<'a>(vdf: &'a VdfMap, role: &str) -> Option<&'a str> {
-    let common = |key| vdf.get_path(&["appinfo", "common", key]);
     vdf.get_path(&["appinfo", "extended", role])
         .and_then(VdfValue::as_str)
-        .or_else(|| common(role)?.as_str())
-        .or_else(|| {
-            common("associations")?
-                .as_map()?
-                .entries()
-                .iter()
-                .find_map(|(_, item)| {
-                    let item = item.as_map()?;
-                    if item.get("type")?.as_str()? == role {
-                        item.get("name")?.as_str()
-                    } else {
-                        None
-                    }
-                })
-        })
+        .or_else(|| vdf.get_path(&["appinfo", "common", role])?.as_str())
+        .or_else(|| association_names(vdf, role).next())
 }
 
 pub fn extract_metadata(appid: u32, vdf: &VdfMap) -> AppMetadataView {

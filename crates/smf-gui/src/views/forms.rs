@@ -1,3 +1,5 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use gpui_kit::{
     component::{
         Sizable,
@@ -12,7 +14,9 @@ use smf_core::{AppDetail, LaunchEntry, PatchSet};
 use super::LibraryBrowser;
 use crate::i18n::Strings;
 use crate::{
-    editor::{MetadataDraft, MetadataField, RawValueType, launch_values},
+    editor::{
+        MetadataDraft, MetadataField, RawValueType, launch_values, validate_localized_addition,
+    },
     state::DetailTab,
     theme::ThemePalette,
 };
@@ -109,6 +113,16 @@ impl TextField {
 pub(super) struct MetadataForm {
     pub fields: [TextField; 11],
     pub note: TextField,
+    pub localized_names: BTreeMap<String, TextField>,
+    saved_names: BTreeMap<String, String>,
+    pub new_language: TextField,
+    pub new_name: TextField,
+}
+
+#[derive(PartialEq)]
+pub(super) enum Revert<'a> {
+    Field(usize),
+    Localized(&'a str),
 }
 
 impl MetadataForm {
@@ -122,19 +136,67 @@ impl MetadataForm {
         let fields = initial
             .fields(s)
             .map(|field| TextField::metadata(field, s, window, cx));
+        let localized_names = initial
+            .localized_names
+            .iter()
+            .map(|(lang, name)| {
+                (
+                    lang.clone(),
+                    TextField::new(name, s.localized_name, window, cx),
+                )
+            })
+            .collect();
         Self {
             fields,
             note: TextField::new(initial.note, s.note_hint, window, cx),
+            localized_names,
+            saved_names: initial.localized_names,
+            new_language: TextField::new("", "schinese", window, cx),
+            new_name: TextField::new("", s.localized_name, window, cx),
         }
     }
 
-    pub fn draft(&self, s: &Strings, cx: &App) -> MetadataDraft {
+    pub fn add_localized_name(
+        &mut self,
+        s: &Strings,
+        window: &mut Window,
+        cx: &mut Context<LibraryBrowser>,
+    ) -> Result<(), String> {
+        let lang = self.new_language.value(cx);
+        validate_localized_addition(
+            s,
+            self.localized_names.keys(),
+            &lang,
+            &self.new_name.value(cx),
+        )?;
+        self.new_language = TextField::new("", "schinese", window, cx);
+        let name = std::mem::replace(
+            &mut self.new_name,
+            TextField::new("", s.localized_name, window, cx),
+        );
+        self.localized_names.insert(lang, name);
+        Ok(())
+    }
+
+    pub fn draft(&self, s: &Strings, cx: &App) -> Result<MetadataDraft, String> {
         let mut draft = MetadataDraft::default();
         for (field, input) in draft.fields(s).into_iter().zip(&self.fields) {
             *field.value = input.value(cx);
         }
         draft.note = self.note.value(cx);
-        draft
+        draft.localized_names = self
+            .localized_names
+            .iter()
+            .map(|(lang, input)| (lang.clone(), input.value(cx)))
+            .collect();
+        // Ctrl+S must also validate and include a partially filled Add row.
+        let lang = self.new_language.value(cx);
+        let name = self.new_name.value(cx);
+        if !lang.is_empty() || !name.is_empty() {
+            validate_localized_addition(s, draft.localized_names.keys(), &lang, &name)?;
+            draft.localized_names.insert(lang, name);
+        }
+        Ok(draft)
     }
 
     // Rebase only fields changed by a raw edit or an explicit Revert.
@@ -142,17 +204,40 @@ impl MetadataForm {
     pub fn refresh(
         &mut self,
         app: &AppDetail,
-        revert: Option<usize>,
+        revert: Option<Revert<'_>>,
         s: &Strings,
         window: &mut Window,
         cx: &mut Context<LibraryBrowser>,
     ) {
         let mut saved = MetadataDraft::from_detail(app);
         for (index, field) in saved.fields(s).into_iter().enumerate() {
-            if revert == Some(index) || self.fields[index].original != *field.value {
+            if revert == Some(Revert::Field(index)) || self.fields[index].original != *field.value {
                 self.fields[index] = TextField::metadata(field, s, window, cx);
             }
         }
+        let mut languages: BTreeSet<_> = self
+            .saved_names
+            .keys()
+            .chain(saved.localized_names.keys())
+            .map(String::as_str)
+            .collect();
+        if let Some(Revert::Localized(lang)) = revert {
+            languages.insert(lang);
+        }
+        for lang in languages {
+            let value = saved.localized_names.get(lang);
+            if revert == Some(Revert::Localized(lang)) || self.saved_names.get(lang) != value {
+                if let Some(name) = value {
+                    self.localized_names.insert(
+                        lang.to_owned(),
+                        TextField::new(name, s.localized_name, window, cx),
+                    );
+                } else {
+                    self.localized_names.remove(lang);
+                }
+            }
+        }
+        self.saved_names = saved.localized_names;
     }
 }
 
@@ -234,6 +319,10 @@ impl Editors {
                 hint(input, if field.date { s.unix_hint } else { field.label });
             }
             hint(&form.note, s.note_hint);
+            hint(&form.new_name, s.localized_name);
+            for input in form.localized_names.values() {
+                hint(input, s.localized_name);
+            }
         }
         if let Some(form) = &self.raw {
             hint(&form.value, s.value);

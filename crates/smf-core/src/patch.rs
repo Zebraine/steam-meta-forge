@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, fs, path::Path};
 use serde::{Deserialize, Serialize};
 use smf_vdf::{VdfMap, VdfValue};
 
-use crate::{CoreError, LaunchEntry, apply_launch_entries, atomic_write};
+use crate::{CoreError, LaunchEntry, apply_association_role, apply_launch_entries, atomic_write};
 
 pub const PATCH_SCHEMA_VERSION: u32 = 1;
 
@@ -77,13 +77,24 @@ pub enum PatchOp {
     ReplaceLaunchEntries {
         entries: Vec<LaunchEntry>,
     },
+    SetAssociation {
+        role: String,
+        names: Vec<String>,
+    },
 }
 
 impl PatchOp {
-    fn path(&self) -> Option<&[String]> {
-        match self {
-            Self::Set { path, .. } | Self::Remove { path } => Some(path),
-            Self::ReplaceLaunchEntries { .. } => None,
+    fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Set { path: a, .. } | Self::Remove { path: a },
+                Self::Set { path: b, .. } | Self::Remove { path: b },
+            ) => a == b,
+            (Self::ReplaceLaunchEntries { .. }, Self::ReplaceLaunchEntries { .. }) => true,
+            (Self::SetAssociation { role: a, .. }, Self::SetAssociation { role: b, .. }) => {
+                a.eq_ignore_ascii_case(b)
+            }
+            _ => false,
         }
     }
 }
@@ -141,8 +152,7 @@ impl PatchSet {
 
     pub fn upsert_app_op(&mut self, appid: u32, op: PatchOp) {
         let ops = &mut self.app_mut(appid).ops;
-        // Set and Remove share one slot per path. Launch replacements share one slot.
-        ops.retain(|existing| existing.path() != op.path());
+        ops.retain(|existing| !existing.same_target(&op));
         ops.push(op);
     }
 
@@ -170,8 +180,58 @@ impl PatchSet {
         );
     }
 
+    pub fn revert_field(&mut self, appid: u32, path: &[&str]) {
+        if let Some(app) = self.apps.get_mut(&appid) {
+            let before = app.ops.len();
+            app.ops.retain(|op| {
+                !matches!(op,
+                    PatchOp::Set { path: key, .. } | PatchOp::Remove { path: key } if key == path
+                )
+            });
+            if before != 0 && app.ops.is_empty() && app.enabled && app.note.is_none() {
+                self.remove_app(appid);
+            }
+        }
+    }
+
     pub fn set_launch_entries(&mut self, appid: u32, entries: Vec<LaunchEntry>) {
         self.upsert_app_op(appid, PatchOp::ReplaceLaunchEntries { entries });
+    }
+
+    pub fn set_association(&mut self, appid: u32, role: impl Into<String>, names: Vec<String>) {
+        self.upsert_app_op(
+            appid,
+            PatchOp::SetAssociation {
+                role: role.into(),
+                names,
+            },
+        );
+    }
+
+    pub fn set_company(&mut self, appid: u32, role: &str, name: impl Into<String>) {
+        let name = name.into();
+        self.set_field(
+            appid,
+            ["appinfo", "extended", role],
+            PatchValue::String(name.clone()),
+        );
+        self.set_association(
+            appid,
+            role,
+            if name.is_empty() { vec![] } else { vec![name] },
+        );
+    }
+
+    pub fn revert_company(&mut self, appid: u32, role: &str) {
+        if let Some(app) = self.apps.get_mut(&appid) {
+            app.ops.retain(|op| match op {
+                PatchOp::Set { path, .. } | PatchOp::Remove { path } => {
+                    path != &["appinfo", "extended", role]
+                }
+                PatchOp::SetAssociation { role: other, .. } => !other.eq_ignore_ascii_case(role),
+                PatchOp::ReplaceLaunchEntries { .. } => true,
+            });
+        }
     }
 
     pub fn set_app_enabled(&mut self, appid: u32, enabled: bool) {
@@ -246,6 +306,9 @@ pub(crate) fn patched_vdf(vdf: &VdfMap, patch: &AppPatch) -> Result<Option<VdfMa
             }
             PatchOp::ReplaceLaunchEntries { entries } => {
                 apply_launch_entries(&mut updated, entries)?
+            }
+            PatchOp::SetAssociation { role, names } => {
+                apply_association_role(&mut updated, role, names)?
             }
         }
     }

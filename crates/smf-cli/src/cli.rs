@@ -167,7 +167,7 @@ pub enum PatchCommand {
     SetMeta {
         appid: u32,
         #[command(flatten)]
-        fields: MetaFields,
+        fields: Box<MetaFields>,
     },
     /// Set a typed value at an exact VDF path.
     #[command(override_usage = "smf patch set [OPTIONS] <APPID> --path <SEG>... --value <VAL>")]
@@ -226,6 +226,15 @@ pub enum ValueType {
 pub struct MetaFields {
     #[arg(long)]
     pub name: Option<String>,
+    /// Set a client-language title. Repeat for additional languages.
+    #[arg(long, value_name = "LANG=NAME", value_parser = parse_localized_name)]
+    pub localized_name: Vec<(String, String)>,
+    /// Delete a localized title from the cache when applied. Repeatable.
+    #[arg(long, value_name = "LANG", value_parser = parse_language)]
+    pub unset_localized_name: Vec<String>,
+    /// Discard this profile's edit for one language. Repeatable.
+    #[arg(long, value_name = "LANG", value_parser = parse_language)]
+    pub revert_localized_name: Vec<String>,
     #[arg(long)]
     pub sort_as: Option<String>,
     #[arg(long)]
@@ -244,6 +253,18 @@ pub struct MetaFields {
     pub installdir: Option<String>,
     #[arg(long)]
     pub note: Option<String>,
+}
+
+fn parse_language(lang: &str) -> Result<String, &'static str> {
+    if lang.is_empty() || lang.contains(['/', '\0']) {
+        return Err("language must be nonempty and cannot contain '/' or NUL");
+    }
+    Ok(lang.to_owned())
+}
+
+fn parse_localized_name(input: &str) -> Result<(String, String), &'static str> {
+    let (lang, name) = input.split_once('=').ok_or("expected LANG=NAME")?;
+    Ok((parse_language(lang)?, name.to_owned()))
 }
 
 #[derive(Args)]

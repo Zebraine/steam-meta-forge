@@ -1,4 +1,7 @@
-use std::{borrow::Cow, collections::HashSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashSet},
+};
 
 use crate::i18n::Strings;
 use smf_core::{
@@ -25,6 +28,7 @@ pub fn editable_metadata(detail: &AppDetail) -> Cow<'_, AppMetadataView> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MetadataDraft {
     pub name: String,
+    pub localized_names: BTreeMap<String, String>,
     pub sort_as: String,
     pub app_type: String,
     pub developer: String,
@@ -59,6 +63,7 @@ impl MetadataDraft {
     pub fn original(m: &AppMetadataView) -> Self {
         Self {
             name: m.name.clone().unwrap_or_default(),
+            localized_names: m.localized_names.clone(),
             sort_as: m.sort_as.clone().unwrap_or_default(),
             app_type: m.app_type.clone().unwrap_or_default(),
             developer: m.developer.clone().unwrap_or_default(),
@@ -130,6 +135,39 @@ impl MetadataDraft {
     }
 }
 
+pub fn localized_path(lang: &str) -> [&str; 4] {
+    ["appinfo", "common", "name_localized", lang]
+}
+
+pub fn validate_localized_addition<'a>(
+    s: &Strings,
+    mut languages: impl Iterator<Item = &'a String>,
+    lang: &str,
+    name: &str,
+) -> Result<(), String> {
+    if lang.is_empty()
+        || !lang
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err(s.invalid_language.into());
+    }
+    if languages.any(|key| key.eq_ignore_ascii_case(lang)) {
+        return Err(s.duplicate_language.into());
+    }
+    if name.contains('\0') {
+        return Err(s.string_nul.into());
+    }
+    Ok(())
+}
+
+pub fn company_role<'a>(path: &[&'a str]) -> Option<&'a str> {
+    match path {
+        ["appinfo", "extended", role @ ("developer" | "publisher")] => Some(role),
+        _ => None,
+    }
+}
+
 fn prune(patches: &mut PatchSet, appid: u32) {
     if patches
         .apps
@@ -141,12 +179,20 @@ fn prune(patches: &mut PatchSet, appid: u32) {
 }
 
 pub fn matches_path(op: &PatchOp, path: &[&str]) -> bool {
-    matches!(op, PatchOp::Set { path: key, .. } | PatchOp::Remove { path: key } if key == path)
+    match op {
+        PatchOp::Set { path: key, .. } | PatchOp::Remove { path: key } => key == path,
+        PatchOp::SetAssociation { role, .. } => {
+            company_role(path).is_some_and(|key| key.eq_ignore_ascii_case(role))
+        }
+        PatchOp::ReplaceLaunchEntries { .. } => false,
+    }
 }
 
 pub fn revert_metadata_field(patches: &mut PatchSet, appid: u32, path: &[&str]) {
-    if let Some(app) = patches.apps.get_mut(&appid) {
-        app.ops.retain(|op| !matches_path(op, path));
+    if let Some(role) = company_role(path) {
+        patches.revert_company(appid, role);
+    } else {
+        patches.revert_field(appid, path);
     }
     prune(patches, appid);
 }
@@ -195,6 +241,14 @@ pub fn apply_metadata_draft(
     let before = patches.apps.get(&id).cloned();
     let mut original = MetadataDraft::original(&detail.metadata);
     let mut saved = MetadataDraft::from_detail(detail);
+    for (lang, name) in &draft.localized_names {
+        if !saved.localized_names.contains_key(lang) {
+            let others = draft.localized_names.keys().filter(|key| *key != lang);
+            validate_localized_addition(s, others, lang, name)?;
+        } else if name.contains('\0') {
+            return Err(s.string_nul.into());
+        }
+    }
     for ((field, base), current) in input
         .fields(s)
         .into_iter()
@@ -202,8 +256,15 @@ pub fn apply_metadata_draft(
         .zip(saved.fields(s))
     {
         let path = field.path;
+        let role = company_role(&path);
+        // Preserve a raw edit or multi-name association on unrelated saves.
+        if role.is_some() && field.value == current.value {
+            continue;
+        }
         if field.value == base.value {
             revert_metadata_field(patches, id, &path);
+        } else if let Some(role) = role {
+            patches.set_company(id, role, field.value.clone());
         } else if field.value == current.value
             && before
                 .as_ref()
@@ -223,6 +284,25 @@ pub fn apply_metadata_draft(
             }
         } else {
             patches.set_field(id, path, PatchValue::String(field.value.clone()));
+        }
+    }
+    let languages: BTreeSet<_> = saved
+        .localized_names
+        .keys()
+        .chain(draft.localized_names.keys())
+        .collect();
+    for lang in languages {
+        let value = draft.localized_names.get(lang);
+        if value == saved.localized_names.get(lang) {
+            continue;
+        }
+        let path = localized_path(lang);
+        if value == original.localized_names.get(lang) {
+            revert_metadata_field(patches, id, &path);
+        } else if let Some(name) = value {
+            patches.set_field(id, path, PatchValue::String(name.clone()));
+        } else {
+            patches.remove_field(id, path);
         }
     }
     let note = (!draft.note.is_empty()).then(|| draft.note.clone());

@@ -27,7 +27,8 @@ pub use diff::{
 pub use error::CoreError;
 pub use library::{LibraryFolder, SteamLibraryIndex};
 pub use metadata::{
-    AppMetadataView, LaunchEntry, apply_launch_entries, extract_launch_entries, extract_metadata,
+    AppMetadataView, LaunchEntry, apply_association_role, apply_launch_entries,
+    extract_associations, extract_launch_entries, extract_metadata,
 };
 pub use patch::{AppPatch, PATCH_SCHEMA_VERSION, PatchOp, PatchSet, PatchValue, apply_app_patch};
 pub use process::{detect_running_steam_pids, is_steam_process};

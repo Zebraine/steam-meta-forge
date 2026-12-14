@@ -6,8 +6,81 @@ use tempfile::tempdir;
 use super::{NAME, text};
 use crate::{
     AppPatch, CoreError, LaunchEntry, PATCH_SCHEMA_VERSION, PatchOp, PatchSet, PatchValue,
-    apply_app_patch, extract_launch_entries,
+    apply_app_patch, extract_associations, extract_launch_entries,
 };
+
+#[test]
+fn schema_one_legacy_operations_still_load_and_apply_unchanged() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("legacy.json");
+    fs::write(&path, r#"{
+        "schema_version":1,"apps":{"42":{"appid":42,"ops":[
+            {"op":"set","path":["appinfo","extended","developer"],"value":{"type":"string","value":"Old"}},
+            {"op":"remove","path":["obsolete"]},
+            {"op":"replace_launch_entries","entries":[{"id":"0","executable":"game"}]}
+        ]}}
+    }"#).unwrap();
+    let patches = PatchSet::load_from_file(&path).unwrap();
+    let mut vdf = VdfMap::new();
+    vdf.set("obsolete", text("x"));
+    assert!(apply_app_patch(&mut vdf, &patches.apps[&42]).unwrap());
+    assert_eq!(
+        vdf.get_path(&["appinfo", "extended", "developer"]),
+        Some(&text("Old"))
+    );
+    assert!(extract_associations(&vdf, "developer").is_empty());
+    assert!(vdf.get("obsolete").is_none());
+    assert_eq!(extract_launch_entries(&vdf)[0].executable, "game");
+}
+
+#[test]
+fn company_operations_round_trip_and_revert_independently_of_other_targets() {
+    let mut patches = PatchSet::default();
+    patches.set_launch_entries(42, vec![]);
+    patches.remove_field(42, NAME);
+    patches.set_association(42, "franchise", vec!["Series".into()]);
+    let unrelated = patches.clone();
+    patches.set_association(42, "DEVELOPER", vec!["Old".into()]);
+    patches.set_company(42, "developer", "Studio");
+    patches.set_company(42, "publisher", "Pub");
+    assert_eq!(patches.apps[&42].ops.len(), 7);
+    let json = serde_json::to_value(&patches).unwrap();
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(
+        json["apps"]["42"]["ops"][4],
+        serde_json::json!({
+            "op":"set_association", "role":"developer", "names":["Studio"]
+        })
+    );
+    assert_eq!(serde_json::from_value::<PatchSet>(json).unwrap(), patches);
+    let mut vdf = VdfMap::new();
+    apply_app_patch(&mut vdf, &patches.apps[&42]).unwrap();
+    for (role, name) in [("developer", "Studio"), ("publisher", "Pub")] {
+        assert_eq!(
+            vdf.get_path(&["appinfo", "extended", role]),
+            Some(&text(name))
+        );
+        assert_eq!(extract_associations(&vdf, role), [name]);
+    }
+    assert!(!apply_app_patch(&mut vdf, &patches.apps[&42]).unwrap());
+    patches.set_company(42, "developer", "");
+    assert!(
+        matches!(patches.apps[&42].ops.last(), Some(PatchOp::SetAssociation { names, .. }) if names.is_empty())
+    );
+    apply_app_patch(&mut vdf, &patches.apps[&42]).unwrap();
+    assert_eq!(
+        vdf.get_path(&["appinfo", "extended", "developer"]),
+        Some(&text(""))
+    );
+    assert!(extract_associations(&vdf, "developer").is_empty());
+    assert_eq!(extract_associations(&vdf, "publisher"), ["Pub"]);
+    patches.revert_company(42, "developer");
+    assert_eq!(patches.apps[&42].ops.len(), 5);
+    patches.remove_field(42, ["appinfo", "extended", "publisher"]);
+    patches.set_association(42, "PUBLISHER", vec!["Other".into()]);
+    patches.revert_company(42, "publisher");
+    assert_eq!(patches, unrelated);
+}
 
 #[test]
 fn tagged_json_round_trips_all_types_order_duplicates_and_launch_extras() {

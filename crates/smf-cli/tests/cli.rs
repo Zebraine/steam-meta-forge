@@ -333,13 +333,151 @@ fn metadata_is_an_optional_overlay_with_a_persistent_note_and_enabled_state() {
     assert_eq!(disabled["name"], "Orchard");
     assert_eq!(
         s.json(&["patch", "list"]),
-        json!([{"appid":286,"enabled":false,"ops":9,"note":"Revised"}])
+        json!([{"appid":286,"enabled":false,"ops":11,"note":"Revised"}])
     );
     s.json(&["patch", "enable", "286"]);
     assert_eq!(s.json(&["inspect", "286", "--with-patch"])["name"], "New");
     s.json(&["patch", "drop", "286"]);
     assert_eq!(s.json(&["patch", "list"]), json!([]));
     assert_eq!(s.shard(0), original);
+}
+
+#[test]
+fn companies_and_localized_names_survive_diff_apply_and_raw_inspection() {
+    let s = Sandbox::new();
+    let mut shard = s.store.load_shard(0).unwrap();
+    let mut app = shard.parse_app(286).unwrap().unwrap();
+    for (id, role, name) in [
+        ("0", "developer", "Old studio"),
+        ("1", "franchise", "Orchard"),
+        ("2", "publisher", "Old publisher"),
+    ] {
+        for (key, value) in [("type", role), ("name", name)] {
+            app.set_path(
+                &["appinfo", "common", "associations", id, key],
+                VdfValue::String(value.into()),
+            )
+            .unwrap();
+        }
+        if role != "franchise" {
+            app.set_path(
+                &["appinfo", "extended", role],
+                VdfValue::String(name.into()),
+            )
+            .unwrap();
+        }
+    }
+    app.set_path(
+        &["appinfo", "common", "associations", "1", "extra"],
+        VdfValue::Int32(7),
+    )
+    .unwrap();
+    for (lang, name) in [("schinese", "旧名称"), ("japanese", "果樹園")] {
+        app.set_path(
+            &["appinfo", "common", "name_localized", lang],
+            VdfValue::String(name.into()),
+        )
+        .unwrap();
+    }
+    shard.set_app_vdf(286, app.clone()).unwrap();
+    fs::write(s.store.shard_path(0), shard.to_bytes().unwrap()).unwrap();
+    s.ok(&[
+        "patch",
+        "set-meta",
+        "286",
+        "--developer",
+        "Dev",
+        "--publisher",
+        "Pub",
+        "--localized-name",
+        "schinese=新名称",
+        "--localized-name",
+        "english=New=Title",
+        "--unset-localized-name",
+        "japanese",
+    ]);
+    let diff = s.ok(&["diff"]);
+    for path in [
+        "extended/developer",
+        "extended/publisher",
+        "common/associations/0/name",
+        "common/associations/2/name",
+        "common/name_localized/schinese",
+        "common/name_localized/japanese",
+        "common/name_localized/english",
+    ] {
+        assert!(diff.contains(&format!("/appinfo/{path}")), "{diff}");
+    }
+    assert!(!diff.contains("associations/1"));
+    s.ok(&["apply", "--force"]);
+    let view = s.json(&["inspect", "286"]);
+    assert_eq!(
+        view["localized_names"],
+        json!({"schinese":"新名称", "english":"New=Title"})
+    );
+    let raw: VdfMap = serde_json::from_value(s.json(&["inspect", "286", "--raw"])).unwrap();
+    let franchise = &["appinfo", "common", "associations", "1"];
+    assert_eq!(raw.get_path(franchise), app.get_path(franchise));
+    for (role, name) in [("developer", "Dev"), ("publisher", "Pub")] {
+        assert_eq!(view[role], name);
+        assert_eq!(
+            raw.get_path(&["appinfo", "extended", role])
+                .and_then(VdfValue::as_str),
+            Some(name)
+        );
+        assert_eq!(smf_core::extract_associations(&raw, role), [name]);
+    }
+    assert!(s.ok(&["diff"]).contains("No changes."));
+}
+
+#[test]
+fn localized_flags_work_alone_validate_before_saving_and_revert_individually() {
+    let s = Sandbox::new();
+    for (flag, value) in [
+        ("--localized-name", "no-equals"),
+        ("--localized-name", "=missing"),
+        ("--localized-name", "foo/bar=test"),
+        ("--unset-localized-name", ""),
+        ("--unset-localized-name", "foo/bar"),
+    ] {
+        s.fail(&["patch", "set-meta", "286", "--name", "Invalid", flag, value]);
+    }
+    assert_eq!(s.json(&["patch", "list"]), json!([]));
+    s.ok(&[
+        "patch",
+        "set-meta",
+        "286",
+        "--localized-name",
+        "english=Title",
+    ]);
+    s.ok(&[
+        "patch",
+        "set-meta",
+        "286",
+        "--unset-localized-name",
+        "japanese",
+        "--unset-localized-name",
+        "schinese",
+    ]);
+    let result = s.json(&[
+        "patch",
+        "set-meta",
+        "286",
+        "--revert-localized-name",
+        "japanese",
+    ]);
+    assert_eq!(result["patch"]["ops"].as_array().unwrap().len(), 2);
+    assert_eq!(result["patch"]["ops"][1]["path"][3], "schinese");
+    s.ok(&[
+        "patch",
+        "set-meta",
+        "286",
+        "--revert-localized-name",
+        "english",
+        "--revert-localized-name",
+        "schinese",
+    ]);
+    assert_eq!(s.json(&["patch", "list"]), json!([]));
 }
 
 #[test]
