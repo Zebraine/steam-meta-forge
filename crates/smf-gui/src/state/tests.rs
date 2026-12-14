@@ -19,8 +19,8 @@ use crate::{
     format::{
         ArtworkStatus, account_label, appinfo_filename, apply_summary, artwork_change,
         artwork_status, artwork_tooltip, backup_badge, backup_compatible, backup_summary,
-        can_compact, changed_files, install_status, metadata_fields, pending_count, restored_files,
-        version_label,
+        can_compact, can_modify_artwork, changed_files, install_status, metadata_fields,
+        pending_count, restored_files, version_label,
     },
     loader::{Options, load_profiles, save_settings, settings_require_reload},
     workflow::{ArtworkEdit, apply_reviewed, tests::PNG},
@@ -412,6 +412,142 @@ fn editable(options: Options) -> GuiState {
         .load_app_detail(87, &library.profiles.patches)
         .unwrap();
     state
+}
+
+#[test]
+fn icon_info_and_missing_hash_guard_are_localized_and_do_not_save_an_override() {
+    let zh = crate::i18n::tr(smf_core::UiLanguage::ZhCn);
+    assert_eq!(
+        EN.icon_scope,
+        "Overwrites Steam's local librarycache icon (affects all accounts). Steam may replace it after a cache refresh or game update; re-apply your profile or restore from Backups."
+    );
+    assert_eq!(
+        zh.icon_scope,
+        "覆写 Steam 本地 librarycache 图标缓存（对所有账号生效）。Steam 刷新缓存或游戏更新时可能被覆盖，重新应用 Profile 即可恢复，也可通过备份还原原图标。"
+    );
+    assert_eq!(
+        EN.no_icon_hash,
+        "This app has no Steam icon hash in appinfo"
+    );
+    assert_eq!(zh.no_icon_hash, "该应用在 appinfo 中没有 Steam 图标哈希");
+    let (temp, options) = fixture();
+    let state = editable(options);
+    let library = state.library.unwrap();
+    let detail = state.selected_detail.unwrap();
+    // The flat fallback can be displayed but does not identify a writable cache entry.
+    assert_eq!(
+        artwork_status(&detail, ArtworkSlot::Icon),
+        ArtworkStatus::Official
+    );
+    assert!(!can_modify_artwork(&detail, ArtworkSlot::Icon));
+    assert!(can_modify_artwork(&detail, ArtworkSlot::Hero));
+    let image = temp.path().join("icon.png");
+    fs::write(&image, PNG).unwrap();
+    for s in [&EN, zh] {
+        let error = library
+            .clone()
+            .edit_artwork(
+                87,
+                ArtworkSlot::Icon,
+                ArtworkEdit::Set(image.clone()),
+                Some(detail.clone()),
+                s,
+            )
+            .err()
+            .unwrap();
+        assert_eq!(error, s.no_icon_hash);
+    }
+    assert_eq!(
+        library.workspace.profiles.load_active_profile().unwrap(),
+        *library.profiles.patches
+    );
+}
+
+#[test]
+fn icon_edit_and_revert_update_both_previews_and_review_without_an_account() {
+    use ArtworkSlot::Icon;
+    let (temp, options) = fixture();
+    let root = options.appinfo.as_ref().unwrap();
+    let mut app = app_map("zulu", "Tool");
+    app.set_path(
+        &["appinfo", "common", "icon"],
+        VdfValue::String("hash87".into()),
+    )
+    .unwrap();
+    write_app_map(root, 87, &app);
+    let live = root.join("appcache/librarycache/87/hash87.jpg");
+    fs::create_dir_all(live.parent().unwrap()).unwrap();
+    fs::write(&live, b"original").unwrap();
+    let mut state = editable(options);
+    let image = temp.path().join("icon.png");
+    fs::write(&image, PNG).unwrap();
+    let detail = state.selected_detail.take().unwrap();
+    assert!(can_modify_artwork(&detail, Icon));
+    assert_eq!(artwork_status(&detail, Icon), ArtworkStatus::Official);
+    let library = state.library.take().unwrap();
+    let (library, detail) = library
+        .edit_artwork(87, Icon, ArtworkEdit::Set(image), Some(detail), &EN)
+        .unwrap();
+    state.finish_artwork(library, detail);
+    let detail = state.selected_detail.take().unwrap();
+    let managed = detail.artwork.icon.clone().unwrap();
+    assert_eq!(managed.extension().unwrap(), "jpg");
+    assert_eq!(
+        state
+            .filtered_entries()
+            .find(|e| e.appid == 87)
+            .unwrap()
+            .icon_path
+            .as_ref(),
+        Some(&managed)
+    );
+    assert_eq!(artwork_status(&detail, Icon), ArtworkStatus::PendingCustom);
+    assert_eq!(pending_count(&detail), 1);
+    assert!(artwork_tooltip(&detail, Icon, &EN).contains("librarycache"));
+    let library = state.library.take().unwrap();
+    let ws = &library.workspace;
+    let patches = &library.profiles.patches;
+    let plan = ws.plan_apply(patches).unwrap();
+    assert_eq!(plan.artwork_changes, detail.pending_artwork_changes);
+    assert!(plan.artwork_account_id.is_none());
+    let action = artwork_change(&plan.artwork_changes[0], &EN);
+    assert!(action.contains("librarycache") && action.contains("hash87.jpg"));
+    let report = apply_reviewed(
+        &EN,
+        ws,
+        patches,
+        &plan,
+        &smf_core::ApplyOptions {
+            force_while_steam_running: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(fs::read(&live).unwrap(), fs::read(&managed).unwrap());
+    let changed = changed_files(&report, &EN);
+    assert!(changed.contains("librarycache") && !changed.contains("Steam account"));
+    let backup = ws.list_backups().unwrap().pop().unwrap();
+    assert!(backup_compatible(&backup, Some(AppInfoVersion::V40)));
+    assert!(backup_compatible(&backup, Some(AppInfoVersion::V41)));
+    let summary = backup_summary(&backup, &EN);
+    assert!(summary.contains("librarycache") && !summary.contains("account"));
+    let zh = crate::i18n::tr(smf_core::UiLanguage::ZhCn);
+    assert!(backup_summary(&backup, zh).contains("缓存"));
+    assert_eq!(
+        ws.restore_backup(&backup.id, true)
+            .unwrap()
+            .restored_artwork_slots,
+        1
+    );
+    assert_eq!(fs::read(&live).unwrap(), b"original");
+    let (library, reverted) = library
+        .edit_artwork(87, Icon, ArtworkEdit::Revert, Some(detail), &EN)
+        .unwrap();
+    assert_eq!(reverted.artwork.icon.as_ref(), Some(&live));
+    assert_eq!(library.catalog.entries()[0].icon_path, Some(live));
+    assert_eq!(artwork_status(&reverted, Icon), ArtworkStatus::Official);
+    assert_eq!(pending_count(&reverted), 0);
+    assert!(!managed.exists());
 }
 
 #[test]

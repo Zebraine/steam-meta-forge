@@ -24,16 +24,31 @@ impl LibrarySnapshot {
     ) -> Result<(Self, AppDetail), String> {
         let store = &self.workspace.profiles;
         let id = &self.profiles.active_profile_id;
+        let mut selected_detail = selected_detail.filter(|d| d.appid == appid);
+        if slot.is_icon() && matches!(edit, ArtworkEdit::Set(_)) {
+            if selected_detail.is_none() {
+                selected_detail = self
+                    .workspace
+                    .load_app_detail(appid, &self.profiles.patches)
+                    .map_err(|e| s.error(&e))?;
+            }
+            let detail = selected_detail.as_ref().ok_or(s.cache_missing)?;
+            if !crate::format::can_modify_artwork(detail, slot) {
+                return Err(s.no_icon_hash.into());
+            }
+        }
         let patches = store
             .edit_active_artwork(id, &self.profiles.patches, appid, slot, edit)
             .map_err(|e| s.error(&e))?
             .ok_or(s.profile_changed)?;
-        let detail = if let Some(mut detail) = selected_detail.filter(|d| d.appid == appid) {
+        let detail = if let Some(mut detail) = selected_detail {
             // Artwork edits leave the effective VDF and its official artwork unchanged.
             let patch = patches.apps.get(&appid);
             let preview = ArtworkPreview::resolve(
                 appid,
                 detail.official_artwork,
+                &self.workspace.installation.librarycache_dir,
+                detail.effective_metadata.icon.as_deref(),
                 detail.active_account,
                 patch,
                 Some(&store.artwork_store()),

@@ -3,11 +3,14 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use smf_core::{AppDetail, ArtworkPatch, ArtworkPlannedChange, FieldChange};
+use smf_core::{AppDetail, ArtworkPatch, ArtworkPlannedChange, ArtworkSlot, FieldChange};
 
 use super::Notice;
 use crate::{
-    format::{artwork_change, date, diff_value, display, pending_count},
+    format::{
+        artwork_change, artwork_targets, can_modify_artwork, date, diff_value, display,
+        pending_count,
+    },
     views::{LibraryBrowser, dot, icon},
 };
 
@@ -130,20 +133,21 @@ impl LibraryBrowser {
             .gap(px(14.))
             .child(toolbar)
             .children(self.feedback());
-        let no_account = detail.active_account.is_none()
-            && detail
-                .patch
-                .as_ref()
-                .is_some_and(|patch| patch.enabled && !patch.artwork.is_empty());
-        let body = body.when(no_account, |body| {
-            body.child(
-                div()
-                    .text_color(self.palette.warning)
-                    .child(self.strings.no_account),
-            )
-        });
+        let active = detail.patch.as_ref().filter(|patch| patch.enabled);
+        let no_account =
+            detail.active_account.is_none() && active.is_some_and(|p| p.has_grid_artwork());
+        let no_hash = active.is_some_and(|p| p.artwork.contains_key(&ArtworkSlot::Icon))
+            && !can_modify_artwork(detail, ArtworkSlot::Icon);
+        let warning = |text: &'static str| div().text_color(self.palette.warning).child(text);
+        let body = body
+            .when(no_account, |body| {
+                body.child(warning(self.strings.no_account))
+            })
+            .when(no_hash, |body| {
+                body.child(warning(self.strings.no_icon_hash))
+            });
         if pending_count(detail) == 0 {
-            if no_account {
+            if no_account || no_hash {
                 return body;
             }
             return body.child(self.notice(
@@ -179,12 +183,7 @@ impl LibraryBrowser {
         }
         let p = self.palette;
         let s = self.strings;
-        let title = format!(
-            "{}  ·  {} {}",
-            s.artwork,
-            s.steam_account,
-            account.unwrap_or(s.unknown)
-        );
+        let title = format!("{}  ·  {}", s.artwork, artwork_targets(changes, account, s));
         Some(
             self.card(IconName::GalleryVerticalEnd, title)
                 .children(changes.iter().map(|change| {

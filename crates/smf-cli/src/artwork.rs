@@ -102,6 +102,9 @@ pub fn preview(
     Ok(ArtworkPreview::resolve(
         appid,
         official,
+        &installation.librarycache_dir,
+        vdf.get_path(&["appinfo", "common", "icon"])
+            .and_then(|v| v.as_str()),
         account,
         patch,
         assets.as_ref(),
@@ -111,6 +114,10 @@ pub fn preview(
 #[derive(Serialize)]
 pub struct Slot<'a> {
     slot: ArtworkSlot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    icon_hash: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_path: Option<&'a Path>,
     official_artwork: Option<&'a Path>,
     custom_grid: Option<&'a Path>,
     profile_override: Option<&'a ArtworkPatch>,
@@ -118,9 +125,11 @@ pub struct Slot<'a> {
     pending: bool,
 }
 
-pub fn slots<'a>(preview: &'a ArtworkPreview, patch: Option<&'a AppPatch>) -> [Slot<'a>; 4] {
+pub fn slots<'a>(preview: &'a ArtworkPreview, patch: Option<&'a AppPatch>) -> [Slot<'a>; 5] {
     ArtworkSlot::ALL.map(|slot| Slot {
         slot,
+        icon_hash: preview.icon_hash.as_deref().filter(|_| slot.is_icon()),
+        target_path: preview.icon_target.as_deref().filter(|_| slot.is_icon()),
         official_artwork: preview.official_artwork.get(slot),
         custom_grid: preview.custom_grid.get(slot),
         profile_override: patch.and_then(|p| p.artwork.get(&slot)),
@@ -154,17 +163,24 @@ pub fn print_slots(w: &mut dyn Write, rows: &[Slot<'_>]) -> io::Result<()> {
             describe(row.profile_override),
             if row.pending { " (pending)" } else { "" }
         )?;
-        for (name, path) in [
-            ("Official", row.official_artwork),
-            ("Custom grid", row.custom_grid),
-            ("Effective", row.effective_artwork),
-        ] {
+        if let Some(hash) = row.icon_hash {
+            writeln!(w, "    Icon hash: {hash}")?;
+        }
+        if let Some(target) = row.target_path {
+            writeln!(w, "    Target: {}", target.display())?;
+        }
+        let mut print_path = |name: &str, path: Option<&Path>| {
             writeln!(
                 w,
                 "    {name}: {}",
                 path.map(|p| p.to_string_lossy()).unwrap_or("-".into())
-            )?;
+            )
+        };
+        print_path("Official", row.official_artwork)?;
+        if row.slot.is_grid() {
+            print_path("Custom grid", row.custom_grid)?;
         }
+        print_path("Effective", row.effective_artwork)?;
     }
     Ok(())
 }

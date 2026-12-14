@@ -9,10 +9,11 @@ use serde::{Deserialize, Serialize};
 use smf_vdf::{AppInfoStore, MonolithicAppInfo, Shard, V42Store};
 
 use crate::{
-    ArtworkPatch, ArtworkPlannedChange, CoreError, ManagedArtworkStore, PatchSet, SteamAccount,
+    ArtworkPatch, ArtworkPlannedChange, CoreError, PatchSet,
     backup::BackupSource,
-    diff::{plan_metadata, plan_monolithic},
+    diff::{ArtworkContext, plan_metadata, plan_monolithic},
     process::check_steam_stopped,
+    steam_path::parent_dir,
 };
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
@@ -156,12 +157,12 @@ pub(crate) fn apply_with_artwork(
     patches: &PatchSet,
     backup_root: Option<&Path>,
     options: &ApplyOptions,
-    artwork: Option<(&SteamAccount, &ManagedArtworkStore)>,
+    artwork: Option<ArtworkContext<'_>>,
 ) -> Result<ApplyReport, CoreError> {
     check_steam_stopped(options.force_while_steam_running)?;
     let mut original_vdf = None;
     let mut monolithic = None;
-    let mut plan = match store {
+    let metadata = match store {
         AppInfoStore::Monolithic(store) if patches.metadata_patches().next().is_some() => {
             let original = fs::read(store.path())?;
             let source = MonolithicAppInfo::from_bytes(&original)?;
@@ -171,20 +172,16 @@ pub(crate) fn apply_with_artwork(
                     found: source.version(),
                 });
             }
-            let plan = plan_monolithic(&source, patches)?;
-            if !plan.monolithic_apps.is_empty() {
+            let metadata = plan_monolithic(&source, patches)?;
+            if !metadata.plan.monolithic_apps.is_empty() {
                 original_vdf = Some(original);
                 monolithic = Some(source);
             }
-            plan
+            metadata
         }
         _ => plan_metadata(store, patches)?,
     };
-    if let Some((account, assets)) = artwork {
-        plan.include_artwork(patches, account, assets)?;
-    } else {
-        patches.require_vdf_only()?;
-    }
+    let plan = metadata.finish(patches, artwork.as_ref())?;
 
     let report = ApplyReport {
         applied_apps: plan.changed_apps().into_iter().collect(),
@@ -240,20 +237,24 @@ pub(crate) fn apply_with_artwork(
         }
     };
 
-    if let Some((account, assets)) = artwork.filter(|_| !report.artwork_changes.is_empty()) {
-        fs::create_dir_all(&account.grid_dir)?;
+    if let Some(artwork) = &artwork {
         for change in &report.artwork_changes {
             if let (ArtworkPatch::Set { sha256, format, .. }, Some(target)) =
                 (&change.patch, &change.target_path)
             {
-                let bytes = assets.verified_bytes(sha256, *format)?;
+                let bytes = artwork.assets.verified_bytes(sha256, *format)?;
+                fs::create_dir_all(parent_dir(target))?;
                 writes.push(StagedWrite::bytes(target, &bytes)?);
             }
         }
     }
     let backup_id = if let Some(root) = backup_root.filter(|_| options.create_backup) {
-        let grid = artwork.map(|(account, _)| (account, report.artwork_changes.as_slice()));
-        Some(backup.create(&report.applied_apps, root, grid)?.id)
+        let account = artwork.as_ref().and_then(|ctx| ctx.account.as_ref());
+        Some(
+            backup
+                .create(&report.applied_apps, root, account, &report.artwork_changes)?
+                .id,
+        )
     } else {
         None
     };

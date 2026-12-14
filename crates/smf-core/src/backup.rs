@@ -13,9 +13,10 @@ use smf_vdf::{
 };
 
 use crate::{
-    ArtworkPlannedChange, ArtworkSlot, CoreError, SteamAccount,
+    ArtworkPlannedChange, ArtworkSlot, CoreError, SteamAccount, SteamInstallation,
     apply::StagedWrite,
-    artwork::{check_grid_dir, grid_file_exists},
+    artwork::{artwork_file_exists, check_artwork_dir},
+    assets::valid_component,
     atomic_write,
     process::check_steam_stopped,
     steam_path::{parent_dir, steam_root_from_appinfo_dir},
@@ -58,10 +59,29 @@ pub struct BackupArtworkSlotRecord {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct BackupIconRecord {
+    pub appid: u32,
+    pub filename: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_file: Option<BackupGridFileRecord>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct BackupArtworkRecord {
-    pub account_id: String,
-    pub grid_dir: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_dir: Option<PathBuf>,
+    #[serde(default)]
     pub slots: Vec<BackupArtworkSlotRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub icons: Vec<BackupIconRecord>,
+}
+
+impl BackupArtworkRecord {
+    pub fn slot_count(&self) -> usize {
+        self.slots.len() + self.icons.len()
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -89,12 +109,17 @@ impl BackupManifest {
     pub fn file_count(&self) -> usize {
         self.shards.len()
             + usize::from(self.monolithic.is_some())
-            + self
-                .artwork
-                .iter()
-                .flat_map(|a| &a.slots)
-                .map(|s| s.previous_files.len())
-                .sum::<usize>()
+            + self.artwork.as_ref().map_or(0, |art| {
+                art.slots
+                    .iter()
+                    .map(|s| s.previous_files.len())
+                    .sum::<usize>()
+                    + art
+                        .icons
+                        .iter()
+                        .filter(|icon| icon.previous_file.is_some())
+                        .count()
+            })
     }
 }
 
@@ -167,7 +192,7 @@ pub fn create_backup(
     affected_apps: &[u32],
     backup_root: &Path,
 ) -> Result<BackupManifest, CoreError> {
-    BackupSource::Shards(store, shards).create(affected_apps, backup_root, None)
+    BackupSource::Shards(store, shards).create(affected_apps, backup_root, None, &[])
 }
 
 pub fn create_monolithic_backup(
@@ -183,7 +208,7 @@ pub fn create_monolithic_backup(
             found,
         });
     }
-    BackupSource::Monolithic(store, Some(&bytes)).create(affected_apps, backup_root, None)
+    BackupSource::Monolithic(store, Some(&bytes)).create(affected_apps, backup_root, None, &[])
 }
 
 pub(crate) enum BackupSource<'a> {
@@ -197,7 +222,8 @@ impl BackupSource<'_> {
         &self,
         affected_apps: &[u32],
         root: &Path,
-        artwork: Option<(&SteamAccount, &[ArtworkPlannedChange])>,
+        account: Option<&SteamAccount>,
+        changes: &[ArtworkPlannedChange],
     ) -> Result<BackupManifest, CoreError> {
         let source = match self {
             Self::Shards(store, _) => parent_dir(&store.shard_path(0)).to_owned(),
@@ -229,7 +255,7 @@ impl BackupSource<'_> {
                 }
                 Self::Monolithic(_, None) => {}
             }
-            if let Some((account, changes)) = artwork.filter(|(_, changes)| !changes.is_empty()) {
+            if !changes.is_empty() {
                 manifest.artwork = Some(backup_artwork(dir, account, changes)?);
             }
             Ok(())
@@ -237,37 +263,76 @@ impl BackupSource<'_> {
     }
 }
 
+fn icon_backup_path(appid: u32, filename: &str) -> PathBuf {
+    Path::new("artwork")
+        .join("icons")
+        .join(format!("{appid}_{filename}"))
+}
+
+fn backup_file(
+    dir: &Path,
+    path: &Path,
+    backup_path: PathBuf,
+) -> Result<BackupGridFileRecord, CoreError> {
+    let bytes = fs::read(path)?;
+    atomic_write(&dir.join(&backup_path), &bytes)?;
+    Ok(BackupGridFileRecord {
+        filename: path.file_name().unwrap().to_string_lossy().into_owned(),
+        backup_path,
+        sha1_hex: digest(&bytes),
+        size_bytes: bytes.len() as u64,
+    })
+}
+
 fn backup_artwork(
     dir: &Path,
-    account: &SteamAccount,
+    account: Option<&SteamAccount>,
     changes: &[ArtworkPlannedChange],
 ) -> Result<BackupArtworkRecord, CoreError> {
     fs::create_dir(dir.join("artwork"))?;
     let mut slots = Vec::new();
+    let mut icons = Vec::new();
     for change in changes {
-        let mut previous_files = Vec::new();
-        for path in &change.existing_files {
-            let filename = path.file_name().unwrap().to_string_lossy().into_owned();
-            let backup_path = Path::new("artwork").join(&filename);
-            let bytes = fs::read(path)?;
-            atomic_write(&dir.join(&backup_path), &bytes)?;
-            previous_files.push(BackupGridFileRecord {
+        let appid = change.appid;
+        if change.slot.is_icon() {
+            let target = change.target_path.as_deref().ok_or_else(|| {
+                CoreError::InvalidArtwork("missing librarycache icon target".into())
+            })?;
+            let filename = target.file_name().unwrap().to_string_lossy().into_owned();
+            let previous_file = if artwork_file_exists(target)? {
+                fs::create_dir_all(dir.join("artwork/icons"))?;
+                Some(backup_file(
+                    dir,
+                    target,
+                    icon_backup_path(appid, &filename),
+                )?)
+            } else {
+                None
+            };
+            icons.push(BackupIconRecord {
+                appid,
                 filename,
-                backup_path,
-                sha1_hex: digest(&bytes),
-                size_bytes: bytes.len() as u64,
+                previous_file,
+            });
+        } else {
+            let mut previous_files = Vec::new();
+            for path in &change.existing_files {
+                let backup_path = Path::new("artwork").join(path.file_name().unwrap());
+                previous_files.push(backup_file(dir, path, backup_path)?);
+            }
+            slots.push(BackupArtworkSlotRecord {
+                appid,
+                slot: change.slot,
+                previous_files,
             });
         }
-        slots.push(BackupArtworkSlotRecord {
-            appid: change.appid,
-            slot: change.slot,
-            previous_files,
-        });
     }
+    let account = account.filter(|_| !slots.is_empty());
     Ok(BackupArtworkRecord {
-        account_id: account.account_id.clone(),
-        grid_dir: account.grid_dir.clone(),
+        account_id: account.map(|a| a.account_id.clone()),
+        grid_dir: account.map(|a| a.grid_dir.clone()),
         slots,
+        icons,
     })
 }
 
@@ -321,13 +386,12 @@ pub fn restore_backup(
         return restore_backup_to_store(backup_dir, &store, force_while_steam_running);
     }
     // The original API also supports restoring shards to a missing or empty directory.
-    check_steam_stopped(force_while_steam_running)?;
-    let manifest = read_manifest(backup_dir)?;
     restore_verified(
         backup_dir,
-        manifest,
         target_appinfo_dir,
         AppInfoVersion::V42,
+        None,
+        force_while_steam_running,
     )
 }
 
@@ -336,17 +400,24 @@ pub fn restore_backup_to_store(
     store: &AppInfoStore,
     force_while_steam_running: bool,
 ) -> Result<RestoreReport, CoreError> {
-    check_steam_stopped(force_while_steam_running)?;
-    let manifest = read_manifest(backup_dir)?;
-    restore_verified(backup_dir, manifest, store.location(), store.version())
+    restore_verified(
+        backup_dir,
+        store.location(),
+        store.version(),
+        None,
+        force_while_steam_running,
+    )
 }
 
-fn restore_verified(
+pub(crate) fn restore_verified(
     backup_dir: &Path,
-    manifest: BackupManifest,
     target: &Path,
     version: AppInfoVersion,
+    installation: Option<&SteamInstallation>,
+    force_while_steam_running: bool,
 ) -> Result<RestoreReport, CoreError> {
+    check_steam_stopped(force_while_steam_running)?;
+    let manifest = read_manifest(backup_dir)?;
     let found = manifest.appinfo_version();
     if (manifest.monolithic.is_some() || !manifest.shards.is_empty()) && found != version {
         return Err(CoreError::AppInfoVersionMismatch {
@@ -400,15 +471,29 @@ fn restore_verified(
     let mut removals = Vec::new();
     let mut restored_artwork_slots = 0;
     if let Some(artwork) = &manifest.artwork {
-        let appinfo_dir = if version == AppInfoVersion::V42 {
-            target
-        } else {
-            parent_dir(target)
-        };
         // Use the selected installation, never a writable path supplied by a manifest.
-        let root = steam_root_from_appinfo_dir(appinfo_dir)?;
-        verify_artwork(backup_dir, &root, artwork, &mut verified, &mut removals)?;
-        restored_artwork_slots = artwork.slots.len();
+        let (root, librarycache) = match installation {
+            Some(install) => (install.root.clone(), install.librarycache_dir.clone()),
+            None => {
+                let appinfo_dir = if version == AppInfoVersion::V42 {
+                    target
+                } else {
+                    parent_dir(target)
+                };
+                let root = steam_root_from_appinfo_dir(appinfo_dir)?;
+                let librarycache = root.join("appcache/librarycache");
+                (root, librarycache)
+            }
+        };
+        verify_artwork(
+            backup_dir,
+            &root,
+            &librarycache,
+            artwork,
+            &mut verified,
+            &mut removals,
+        )?;
+        restored_artwork_slots = artwork.slot_count();
     }
 
     // Stage only the bytes that passed verification, without reopening the backup.
@@ -435,53 +520,103 @@ fn restore_verified(
 fn verify_artwork(
     backup_dir: &Path,
     root: &Path,
+    librarycache: &Path,
     artwork: &BackupArtworkRecord,
     verified: &mut Vec<(PathBuf, Vec<u8>)>,
     removals: &mut Vec<PathBuf>,
 ) -> Result<(), CoreError> {
-    if !valid_account_id(&artwork.account_id) || backup_dir.join("artwork").is_symlink() {
+    if backup_dir.join("artwork").is_symlink() || backup_dir.join("artwork/icons").is_symlink() {
         return Err(CoreError::InvalidBackup(
-            "invalid artwork account or directory".into(),
+            "invalid artwork backup directory".into(),
         ));
     }
-    let grid = grid_dir(root, &artwork.account_id);
-    check_grid_dir(&grid)?;
+    if !artwork.slots.is_empty() {
+        let id = artwork
+            .account_id
+            .as_deref()
+            .filter(|id| valid_account_id(id))
+            .ok_or_else(|| CoreError::InvalidBackup("invalid artwork account".into()))?;
+        let grid = grid_dir(root, id);
+        check_artwork_dir(&grid, 4)?;
+        let mut seen = BTreeSet::new();
+        for slot in &artwork.slots {
+            if !slot.slot.is_grid() || !seen.insert((slot.appid, slot.slot)) {
+                return Err(CoreError::InvalidBackup(
+                    "invalid or duplicate grid slot".into(),
+                ));
+            }
+            let mut absent: BTreeSet<_> = slot.slot.grid_filenames(slot.appid).collect();
+            for record in &slot.previous_files {
+                let name = &record.filename;
+                if !absent.remove(name) {
+                    return Err(CoreError::InvalidBackup(format!(
+                        "invalid artwork file {name}"
+                    )));
+                }
+                let target = grid.join(name);
+                artwork_file_exists(&target)?;
+                let bytes = verify_file(backup_dir, Path::new("artwork").join(name), record)?;
+                verified.push((target, bytes));
+            }
+            for name in absent {
+                let target = grid.join(name);
+                if artwork_file_exists(&target)? {
+                    removals.push(target);
+                }
+            }
+        }
+    }
+
     let mut seen = BTreeSet::new();
-    for slot in &artwork.slots {
-        if !seen.insert((slot.appid, slot.slot)) {
-            return Err(CoreError::InvalidBackup("duplicate artwork slot".into()));
+    for icon in &artwork.icons {
+        if !icon
+            .filename
+            .strip_suffix(".jpg")
+            .is_some_and(valid_component)
+            || !seen.insert(icon.appid)
+        {
+            return Err(CoreError::InvalidBackup(
+                "invalid or duplicate icon filename".into(),
+            ));
         }
-        let mut absent = BTreeSet::from(slot.slot.grid_filenames(slot.appid));
-        for record in &slot.previous_files {
-            let name = &record.filename;
-            let relative = Path::new("artwork").join(name);
-            if !absent.remove(name) || record.backup_path != relative {
-                return Err(CoreError::InvalidBackup(format!(
-                    "invalid artwork file {name}"
-                )));
+        let dir = librarycache.join(icon.appid.to_string());
+        check_artwork_dir(&dir, 3)?;
+        let target = dir.join(&icon.filename);
+        let exists = artwork_file_exists(&target)?;
+        if let Some(record) = &icon.previous_file {
+            if record.filename != icon.filename {
+                return Err(CoreError::InvalidBackup("icon filename mismatch".into()));
             }
-            let source = backup_dir.join(relative);
-            if !source.symlink_metadata()?.is_file() {
-                return Err(CoreError::InvalidBackup(format!(
-                    "invalid artwork backup {name}"
-                )));
-            }
-            let bytes = fs::read(source)?;
-            if bytes.len() as u64 != record.size_bytes || digest(&bytes) != record.sha1_hex {
-                return Err(CoreError::InvalidBackup(format!(
-                    "{name} size or SHA-1 mismatch"
-                )));
-            }
-            let target = grid.join(name);
-            grid_file_exists(&target)?;
+            let bytes = verify_file(
+                backup_dir,
+                icon_backup_path(icon.appid, &icon.filename),
+                record,
+            )?;
             verified.push((target, bytes));
-        }
-        for name in absent {
-            let target = grid.join(name);
-            if grid_file_exists(&target)? {
-                removals.push(target);
-            }
+        } else if exists {
+            removals.push(target);
         }
     }
     Ok(())
+}
+
+fn verify_file(
+    backup_dir: &Path,
+    relative: PathBuf,
+    record: &BackupGridFileRecord,
+) -> Result<Vec<u8>, CoreError> {
+    let name = &record.filename;
+    let source = backup_dir.join(&relative);
+    if record.backup_path != relative || !source.symlink_metadata()?.is_file() {
+        return Err(CoreError::InvalidBackup(format!(
+            "invalid artwork backup {name}"
+        )));
+    }
+    let bytes = fs::read(source)?;
+    if bytes.len() as u64 != record.size_bytes || digest(&bytes) != record.sha1_hex {
+        return Err(CoreError::InvalidBackup(format!(
+            "{name} size or SHA-1 mismatch"
+        )));
+    }
+    Ok(bytes)
 }

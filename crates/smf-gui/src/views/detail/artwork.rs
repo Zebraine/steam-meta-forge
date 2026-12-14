@@ -8,13 +8,14 @@ use gpui_kit::{
 use smf_core::{AppDetail, ArtworkSlot};
 
 use crate::{
-    format::{ArtworkStatus, account_label, artwork_status, artwork_tooltip},
+    format::{ArtworkStatus, account_label, artwork_status, artwork_tooltip, can_modify_artwork},
     state::Loading,
     views::{LibraryBrowser, dot, forms::button, icon},
     workflow::ArtworkEdit,
 };
 
-const SLOTS: [ArtworkSlot; 4] = [
+const SLOTS: [ArtworkSlot; 5] = [
+    ArtworkSlot::Icon,
     ArtworkSlot::Header,
     ArtworkSlot::Hero,
     ArtworkSlot::Logo,
@@ -26,11 +27,10 @@ impl LibraryBrowser {
         let p = self.palette;
         let s = self.strings;
         let art = &detail.artwork;
-        let ready_count = usize::from(art.icon.is_some())
-            + SLOTS
-                .iter()
-                .filter(|&&slot| art.get(slot).is_some())
-                .count();
+        let ready_count = SLOTS
+            .iter()
+            .filter(|&&slot| art.get(slot).is_some())
+            .count();
         let account = detail.active_account.as_ref();
         let notice = if matches!(self.state.loading, Some(Loading::Artwork)) {
             Some((p.blue, s.saving_artwork))
@@ -43,12 +43,6 @@ impl LibraryBrowser {
             || s.no_account.to_string(),
             |account| format!("{} · {}", s.steam_account, account_label(account)),
         );
-        let icon_path = art.icon.as_deref();
-        let (label, color) = if icon_path.is_some() {
-            (s.ready, p.installed)
-        } else {
-            (s.missing, p.muted)
-        };
         self.card(
             IconName::GalleryVerticalEnd,
             format!("{}  ·  {ready_count}/5", s.artwork),
@@ -95,21 +89,6 @@ impl LibraryBrowser {
                         .as_ref()
                         .and_then(|result| result.as_ref().err()),
                     |body, error| body.child(div().text_color(p.warning).child(error.clone())),
-                )
-                .child(
-                    h_flex()
-                        .id("artwork-icon")
-                        .h(px(49.))
-                        .gap(px(10.))
-                        .when_some(icon_path, |row, path| {
-                            let path = path.display().to_string();
-                            row.tooltip(move |window, cx| {
-                                Tooltip::new(path.clone()).build(window, cx)
-                            })
-                        })
-                        .child(self.thumbnail(icon_path))
-                        .child(div().flex_1().child(s.icon))
-                        .child(self.artwork_badge(label, color)),
                 )
                 .children(SLOTS.map(|slot| self.artwork_row(detail, slot, cx))),
         )
@@ -168,16 +147,43 @@ impl LibraryBrowser {
         };
         let tooltip = artwork_tooltip(detail, slot, s);
         let busy = self.state.loading.is_some();
+        let can_modify = can_modify_artwork(detail, slot);
+        let slot_label = h_flex()
+            .items_center()
+            .gap(px(5.))
+            .whitespace_nowrap()
+            .child(s.slot(slot))
+            .when(slot.is_icon(), |label| {
+                label.child(
+                    div()
+                        .id("icon-scope-info")
+                        .p(px(2.))
+                        .rounded(px(4.))
+                        .hover(move |s| s.bg(p.panel))
+                        .child(icon(IconName::Info, p.secondary, 14.))
+                        .tooltip(move |window, cx| Tooltip::new(s.icon_scope).build(window, cx)),
+                )
+            });
+        let modify = button(("modify-art", slot as usize), s.modify)
+            .disabled(busy || !can_modify)
+            .on_click(cx.listener(move |view, _, _, cx| view.modify_artwork(slot, cx)));
         let actions = h_flex()
             .gap(px(3.))
             .flex_wrap()
             .child(
-                button(("modify-art", slot as usize), s.modify)
-                    .disabled(busy)
-                    .on_click(cx.listener(move |view, _, _, cx| view.modify_artwork(slot, cx))),
+                div()
+                    .id(("modify-art-hint", slot as usize))
+                    .when(!can_modify, |wrapper| {
+                        wrapper.tooltip(move |window, cx| {
+                            Tooltip::new(s.no_icon_hash).build(window, cx)
+                        })
+                    })
+                    .child(modify),
             )
             .when(
-                detail.custom_grid.get(slot).is_some() && status != ArtworkStatus::PendingClear,
+                slot.is_grid()
+                    && detail.custom_grid.get(slot).is_some()
+                    && status != ArtworkStatus::PendingClear,
                 |row| {
                     row.child(
                         button(("clear-art", slot as usize), s.clear_artwork)
@@ -213,10 +219,15 @@ impl LibraryBrowser {
             .border_color(p.border)
             .gap(px(10.))
             .py(px(8.))
-            .when(!tooltip.is_empty(), |row| {
-                row.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-            })
-            .child(self.thumbnail(detail.artwork.get(slot)))
+            .child(
+                self.thumbnail(detail.artwork.get(slot))
+                    .id(("artwork-preview", slot as usize))
+                    .when(!tooltip.is_empty(), |thumb| {
+                        thumb.tooltip(move |window, cx| {
+                            Tooltip::new(tooltip.clone()).build(window, cx)
+                        })
+                    }),
+            )
             .child(
                 v_flex()
                     .flex_1()
@@ -225,7 +236,7 @@ impl LibraryBrowser {
                     .child(
                         h_flex()
                             .justify_between()
-                            .child(s.slot(slot))
+                            .child(slot_label)
                             .child(self.artwork_badge(label, color)),
                     )
                     .child(actions),

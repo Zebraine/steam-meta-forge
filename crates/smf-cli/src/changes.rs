@@ -190,12 +190,16 @@ pub fn backup(paths: &Paths, command: BackupCommand, out: Output<'_>) -> Result<
                         "shards"
                     };
                     let files = match &row.artwork {
-                        Some(art) => format!(
-                            "{} ({} artwork slots, account {})",
-                            row.file_count,
-                            art.slots.len(),
-                            art.account_id
-                        ),
+                        Some(art) => {
+                            let mut targets = vec![format!("{} artwork slots", art.slot_count())];
+                            if let Some(id) = &art.account_id {
+                                targets.push(format!("account {id}"));
+                            }
+                            if !art.icons.is_empty() {
+                                targets.push("librarycache".into());
+                            }
+                            format!("{} ({})", row.file_count, targets.join(", "))
+                        }
                         None => format!("{} ({kind})", row.file_count),
                     };
                     writeln!(

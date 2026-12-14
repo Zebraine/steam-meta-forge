@@ -4,7 +4,7 @@ use crate::{editor::RawValueType, i18n::Strings};
 use smf_core::{
     AppDetail, AppInfoVersion, AppMetadataView, ApplyPlan, ApplyReport, ArtworkPatch,
     ArtworkPlannedChange, ArtworkSlot, BackupManifest, CatalogSort, RestoreReport, SteamAccount,
-    VdfMap, VdfValue,
+    VdfMap, VdfValue, assets::icon_filename,
 };
 
 pub fn sorts(s: &Strings) -> [(CatalogSort, &'static str); 4] {
@@ -62,6 +62,10 @@ pub enum ArtworkStatus {
     Missing,
 }
 
+pub fn can_modify_artwork(detail: &AppDetail, slot: ArtworkSlot) -> bool {
+    slot.is_grid() || icon_filename(detail.effective_metadata.icon.as_deref()).is_some()
+}
+
 pub fn artwork_status(detail: &AppDetail, slot: ArtworkSlot) -> ArtworkStatus {
     match detail.patch.as_ref().and_then(|p| p.artwork.get(&slot)) {
         Some(ArtworkPatch::Set { .. }) => ArtworkStatus::PendingCustom,
@@ -99,14 +103,27 @@ pub fn artwork_tooltip(detail: &AppDetail, slot: ArtworkSlot, s: &Strings) -> St
                 ..
             } => {
                 lines.push(format!("{width}×{height} {}", format.ext().to_uppercase()));
+                if slot.is_icon() {
+                    if let Some(name) = icon_filename(detail.effective_metadata.icon.as_deref()) {
+                        lines.push(format!("{} · {}/{name}", s.icon_cache, detail.appid));
+                    } else {
+                        lines.push(s.no_icon_hash.into());
+                    }
+                    return lines.join("\n");
+                }
                 slot.grid_filename(detail.appid, *format)
+                    .unwrap_or_default()
             }
             ArtworkPatch::Clear => detail
                 .pending_artwork_changes
                 .iter()
                 .find(|change| change.slot == slot)
                 .map_or_else(
-                    || slot.grid_filenames(detail.appid).join(", "),
+                    || {
+                        slot.grid_filenames(detail.appid)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    },
                     |change| filenames(&change.remove_files),
                 ),
         };
@@ -120,6 +137,12 @@ pub fn artwork_change(change: &ArtworkPlannedChange, s: &Strings) -> String {
         ArtworkPatch::Clear => format!("{} · {}", s.clear_artwork, filenames(&change.remove_files)),
         ArtworkPatch::Set { .. } => {
             let target = filenames(&change.target_path);
+            if change.slot.is_icon() {
+                return format!(
+                    "{} · {} · {}/{target}",
+                    s.set_artwork, s.icon_cache, change.appid
+                );
+            }
             let mut line = format!("{} · {target}", s.set_artwork);
             if !change.existing_files.is_empty() {
                 line.push_str(&format!(
@@ -131,6 +154,25 @@ pub fn artwork_change(change: &ArtworkPlannedChange, s: &Strings) -> String {
             line
         }
     }
+}
+
+pub fn artwork_targets(
+    changes: &[ArtworkPlannedChange],
+    account: Option<&str>,
+    s: &Strings,
+) -> String {
+    let mut targets = Vec::new();
+    if changes.iter().any(|change| change.slot.is_icon()) {
+        targets.push(s.icon_cache.to_owned());
+    }
+    if changes.iter().any(|change| change.slot.is_grid()) {
+        targets.push(format!(
+            "{} {}",
+            s.steam_account,
+            account.unwrap_or(s.unknown)
+        ));
+    }
+    targets.join("  ·  ")
 }
 
 pub fn can_compact(plan: &ApplyPlan) -> bool {
@@ -190,8 +232,13 @@ pub fn backup_summary(backup: &BackupManifest, s: &Strings) -> String {
         parts.push(s.shard_count(backup.shards.len()));
     }
     if let Some(art) = &backup.artwork {
-        parts.push(s.artwork_count(art.slots.len()));
-        parts.push(format!("{} {}", s.steam_account, art.account_id));
+        parts.push(s.artwork_count(art.slot_count()));
+        if !art.icons.is_empty() {
+            parts.push(format!("{} · {}", s.icon, s.icon_cache));
+        }
+        if let Some(id) = &art.account_id {
+            parts.push(format!("{} {id}", s.steam_account));
+        }
     }
     parts.join("  ·  ")
 }
@@ -213,11 +260,13 @@ pub fn changed_files(report: &ApplyReport, s: &Strings) -> String {
             .iter()
             .flat_map(|change| change.target_path.iter().chain(&change.remove_files));
         lines.push(format!(
-            "{}  ·  {} {}  ·  {}",
+            "{}  ·  {}",
             s.artwork_count(report.artwork_changes.len()),
-            s.steam_account,
-            report.artwork_account_id.as_deref().unwrap_or(s.unknown),
-            s.changed_grid
+            artwork_targets(
+                &report.artwork_changes,
+                report.artwork_account_id.as_deref(),
+                s
+            )
         ));
         lines.push(filenames(files));
     }

@@ -209,12 +209,7 @@ impl LibraryBrowser {
                             .child(format!(
                                 "{}  ·  {}",
                                 self.strings.source,
-                                entry
-                                    .artwork
-                                    .as_ref()
-                                    .filter(|_| artwork_only(entry))
-                                    .map_or(&entry.source_appinfo_dir, |art| &art.grid_dir)
-                                    .display()
+                                backup_sources(entry)
                             )),
                     )
                     .when(confirming && compatible, |s| {
@@ -223,16 +218,21 @@ impl LibraryBrowser {
                             paths.push(installation.appinfo_path.display().to_string());
                         }
                         if let Some(art) = &entry.artwork {
-                            paths.push(
-                                installation
-                                    .root
-                                    .join("userdata")
-                                    .join(&art.account_id)
-                                    .join("config")
-                                    .join("grid")
-                                    .display()
-                                    .to_string(),
-                            );
+                            if !art.icons.is_empty() {
+                                paths.push(installation.librarycache_dir.display().to_string());
+                            }
+                            if let Some(id) = &art.account_id {
+                                paths.push(
+                                    installation
+                                        .root
+                                        .join("userdata")
+                                        .join(id)
+                                        .join("config")
+                                        .join("grid")
+                                        .display()
+                                        .to_string(),
+                                );
+                            }
                         }
                         let destination = paths.join(" + ");
                         s.child(
@@ -262,4 +262,27 @@ impl LibraryBrowser {
         body.children(self.steam_warning(modal, self.strings.force_restore, cx))
             .child(self.modal_scroll(modal, list))
     }
+}
+
+fn backup_sources(backup: &BackupManifest) -> String {
+    let mut paths = Vec::new();
+    if !artwork_only(backup) {
+        paths.push(backup.source_appinfo_dir.display().to_string());
+    }
+    if let Some(art) = &backup.artwork {
+        if let Some(grid) = &art.grid_dir {
+            paths.push(grid.display().to_string());
+        }
+        if !art.icons.is_empty() {
+            let mut cache = backup.source_appinfo_dir.clone();
+            if cache.ends_with("appinfo") {
+                cache.pop();
+            }
+            if !cache.ends_with("appcache") {
+                cache.push("appcache");
+            }
+            paths.push(cache.join("librarycache").display().to_string());
+        }
+    }
+    paths.join(" + ")
 }

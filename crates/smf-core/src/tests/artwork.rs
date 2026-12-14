@@ -276,7 +276,7 @@ fn clone_rename_revert_replace_and_delete_collect_only_the_last_reference() {
     assert_eq!(count(), 0);
 }
 
-fn workspace() -> (TempDir, SmfWorkspace, PathBuf) {
+pub(super) fn workspace() -> (TempDir, SmfWorkspace, PathBuf) {
     let (temp, install) = installation();
     let grid = install.root.join("userdata/42/config/grid");
     let ws = SmfWorkspace::open(
@@ -288,7 +288,7 @@ fn workspace() -> (TempDir, SmfWorkspace, PathBuf) {
     (temp, ws, grid)
 }
 
-fn options() -> ApplyOptions {
+pub(super) fn options() -> ApplyOptions {
     ApplyOptions {
         force_while_steam_running: true,
         ..Default::default()
@@ -538,15 +538,19 @@ fn neither_managed_images_nor_grid_writes_follow_symlinks() {
 
 #[test]
 fn slot_names_are_closed_and_follow_steam_priority() {
-    for (slot, base) in ArtworkSlot::ALL
+    for (slot, base) in ArtworkSlot::GRID_SLOTS
         .into_iter()
         .zip(["44p", "44_hero", "44_logo", "44"])
     {
         assert_eq!(slot.as_str().parse::<ArtworkSlot>().unwrap(), slot);
         assert_eq!(
-            slot.grid_filenames(44),
+            slot.grid_filenames(44).collect::<Vec<_>>(),
             [format!("{base}.jpg"), format!("{base}.png")]
         );
     }
-    assert!("icon".parse::<ArtworkSlot>().is_err());
+    assert_eq!("icon".parse::<ArtworkSlot>().unwrap(), Icon);
+    assert_eq!(ArtworkSlot::ALL, [Icon, Capsule, Hero, Logo, Header]);
+    assert!(Icon.is_icon() && !Icon.is_grid());
+    assert!(Icon.grid_filenames(44).next().is_none());
+    assert!("unknown".parse::<ArtworkSlot>().is_err());
 }

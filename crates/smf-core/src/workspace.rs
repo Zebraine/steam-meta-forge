@@ -7,9 +7,13 @@ use crate::{
     AppArtwork, AppCatalog, AppMetadataView, AppPatch, ApplyOptions, ApplyPlan, ApplyReport,
     ArtworkPlannedChange, BackupManifest, CoreError, CustomGridArtwork, FieldChange, PatchSet,
     ProfileStore, RestoreReport, SteamAccount, SteamInstallation, SteamLibraryIndex, VdfMap,
-    apply::apply_with_artwork, artwork::ArtworkPreview, diff::plan_metadata, diff_vdf,
-    extract_metadata, list_backups, patch::patched_vdf, resolve_app_artwork, resolve_steam_account,
-    restore_backup_to_store,
+    apply::apply_with_artwork,
+    artwork::ArtworkPreview,
+    backup::restore_verified,
+    diff::{ArtworkContext, plan_metadata},
+    diff_vdf, extract_metadata, list_backups,
+    patch::patched_vdf,
+    resolve_app_artwork, resolve_steam_account,
 };
 
 #[derive(Serialize, Clone, Debug)]
@@ -83,7 +87,11 @@ impl SmfWorkspace {
             Some(&self.installation.librarycache_dir),
             &self.languages(),
         )?;
-        catalog.set_grid_dir(self.active_account()?.map(|a| a.grid_dir), patches);
+        catalog.set_artwork_context(
+            self.profiles.artwork_store(),
+            self.active_account()?.map(|a| a.grid_dir),
+            patches,
+        );
         Ok(catalog)
     }
 
@@ -119,6 +127,8 @@ impl SmfWorkspace {
         let preview = ArtworkPreview::resolve(
             appid,
             official,
+            &self.installation.librarycache_dir,
+            effective_metadata.icon.as_deref(),
             self.active_account()?,
             patch,
             Some(&self.profiles.artwork_store()),
@@ -145,21 +155,27 @@ impl SmfWorkspace {
         }))
     }
 
-    fn artwork_account(&self, patches: &PatchSet) -> Result<Option<SteamAccount>, CoreError> {
+    fn artwork_context(&self, patches: &PatchSet) -> Result<Option<ArtworkContext<'_>>, CoreError> {
         if !patches.has_enabled_artwork() {
             return Ok(None);
         }
-        self.active_account()?.map(Some).ok_or_else(|| {
-            CoreError::SteamAccountNotFound("artwork requires a Steam user account".into())
-        })
+        let account = if patches.has_enabled_grid_artwork() {
+            Some(self.active_account()?.ok_or_else(|| {
+                CoreError::SteamAccountNotFound("grid artwork requires a Steam user account".into())
+            })?)
+        } else {
+            None
+        };
+        Ok(Some(ArtworkContext {
+            account,
+            librarycache_dir: &self.installation.librarycache_dir,
+            assets: self.profiles.artwork_store(),
+        }))
     }
 
     pub fn plan_apply(&self, patches: &PatchSet) -> Result<ApplyPlan, CoreError> {
-        let mut plan = plan_metadata(&self.store, patches)?;
-        if let Some(account) = self.artwork_account(patches)? {
-            plan.include_artwork(patches, &account, &self.profiles.artwork_store())?;
-        }
-        Ok(plan)
+        plan_metadata(&self.store, patches)?
+            .finish(patches, self.artwork_context(patches)?.as_ref())
     }
 
     pub fn apply_patches(
@@ -167,14 +183,12 @@ impl SmfWorkspace {
         patches: &PatchSet,
         options: &ApplyOptions,
     ) -> Result<ApplyReport, CoreError> {
-        let account = self.artwork_account(patches)?;
-        let store = self.profiles.artwork_store();
         apply_with_artwork(
             &self.store,
             patches,
             Some(&self.backups_dir),
             options,
-            account.as_ref().map(|a| (a, &store)),
+            self.artwork_context(patches)?,
         )
     }
 
@@ -194,6 +208,12 @@ impl SmfWorkspace {
         if dir.is_symlink() {
             return Err(CoreError::InvalidBackupId(backup_id.to_owned()));
         }
-        restore_backup_to_store(&dir, &self.store, force)
+        restore_verified(
+            &dir,
+            self.store.location(),
+            self.store.version(),
+            Some(&self.installation),
+            force,
+        )
     }
 }

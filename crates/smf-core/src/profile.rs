@@ -217,10 +217,13 @@ impl ProfileStore {
     ) -> Result<PatchSet, CoreError> {
         match edit {
             ArtworkEdit::Set(source) => {
-                let patch = self.artwork_store().ingest_file(&source)?;
+                let patch = self.artwork_store().ingest_file_for_slot(slot, &source)?;
                 patches.set_artwork(appid, slot, patch);
             }
-            ArtworkEdit::Clear => patches.set_artwork(appid, slot, ArtworkPatch::Clear),
+            ArtworkEdit::Clear => {
+                ArtworkPatch::Clear.validate(slot)?;
+                patches.set_artwork(appid, slot, ArtworkPatch::Clear);
+            }
             ArtworkEdit::Revert => patches.revert_artwork(appid, slot),
         }
         let result = self.write_profile(id, &patches, true);

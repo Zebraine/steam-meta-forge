@@ -118,6 +118,16 @@ pub struct AppPatch {
 }
 
 impl AppPatch {
+    pub fn has_grid_artwork(&self) -> bool {
+        self.artwork.keys().any(|slot| slot.is_grid())
+    }
+
+    pub(crate) fn is_grid_only(&self) -> bool {
+        self.ops.is_empty()
+            && !self.artwork.is_empty()
+            && !self.artwork.contains_key(&ArtworkSlot::Icon)
+    }
+
     pub fn patch_count(&self) -> usize {
         self.ops.len() + self.artwork.len()
     }
@@ -196,17 +206,24 @@ impl PatchSet {
             .any(|app| app.enabled && !app.artwork.is_empty())
     }
 
-    pub(crate) fn metadata_patches(&self) -> impl Iterator<Item = &AppPatch> {
-        // Preserve classification of legacy note-only entries. Pure artwork
-        // overrides do not depend on the app being present in appinfo.
+    pub fn has_enabled_grid_artwork(&self) -> bool {
         self.apps
             .values()
-            .filter(|p| p.enabled && (!p.ops.is_empty() || p.artwork.is_empty()))
+            .any(|p| p.enabled && p.has_grid_artwork())
+    }
+
+    pub(crate) fn metadata_patches(&self) -> impl Iterator<Item = &AppPatch> {
+        // Only pure grid overrides are independent of appinfo. Icons need common.icon.
+        self.apps
+            .values()
+            .filter(|p| p.enabled && !p.is_grid_only())
     }
 
     pub(crate) fn require_vdf_only(&self) -> Result<(), CoreError> {
         if self.has_enabled_artwork() {
-            return Err(CoreError::InvalidSetting("managed artwork requires a profile and Steam account. Use SmfWorkspace to plan or apply it".into()));
+            return Err(CoreError::InvalidSetting(
+                "managed artwork requires a profile. Use SmfWorkspace to plan or apply it".into(),
+            ));
         }
         Ok(())
     }
@@ -310,8 +327,8 @@ impl PatchSet {
             });
         }
         for (&key, patch) in &self.apps {
-            for artwork in patch.artwork.values() {
-                artwork.validate()?;
+            for (&slot, artwork) in &patch.artwork {
+                artwork.validate(slot)?;
             }
             if key != patch.appid {
                 return Err(CoreError::InvalidPatch(format!(

@@ -64,6 +64,74 @@ fn library() -> Sandbox {
 }
 
 #[test]
+fn icon_override_is_portable_and_applies_without_a_steam_account() {
+    let s = library();
+    let live = s
+        .steam_root()
+        .join("appcache/librarycache/286/original.jpg");
+    let original = b"steam's cached icon";
+    fs::write(&live, original).unwrap();
+    let source = s.home.path().join("icon.png");
+    image::DynamicImage::new_rgba8(12, 5).save(&source).unwrap();
+    let edit = s.json(&["artwork", "set", "286", "icon", "icon.png"]);
+    fs::remove_file(source).unwrap();
+    assert_eq!(edit["patch"]["format"], "jpg");
+    let hash = edit["patch"]["sha256"].as_str().unwrap();
+    let relative = format!("settings/artwork/{hash}.jpg");
+    let managed = s.home.path().join(&relative);
+    let jpeg = fs::read(&managed).unwrap();
+    assert_eq!(
+        image::guess_format(&jpeg).unwrap(),
+        image::ImageFormat::Jpeg
+    );
+    let error = s.fail(&["artwork", "clear", "286", "icon"]);
+    assert!(error.contains("cache") && error.contains("revert") && error.contains("backup"));
+    let list = s.json(&["artwork", "list", "286"]);
+    let icon = &list[0];
+    assert_eq!(icon["slot"], "icon");
+    assert_eq!(icon["icon_hash"], "original");
+    assert_eq!(icon["target_path"], json!(live));
+    assert_eq!(icon["effective_artwork"], relative);
+    assert_eq!(icon["profile_override"], edit["patch"]);
+    assert_eq!(icon["pending"], true);
+    let text = s.ok(&["artwork", "list", "286"]);
+    assert!(text.contains("icon: set") && text.contains("original.jpg"));
+    let row = &s.json(&["list", "--modified-only"])[0];
+    assert_eq!(row["icon_path"], relative);
+    assert_eq!(row["patch_state"], "pending");
+    let diff = s.json(&["diff"]);
+    assert_eq!(diff["artwork_changes"][0]["target_path"], json!(live));
+    assert!(diff["artwork_account_id"].is_null());
+    assert!(s.ok(&["diff"]).contains("librarycache"));
+    assert_eq!(fs::read(&live).unwrap(), original);
+    s.ok(&["profile", "export", "default", "icons.smf.zip"]);
+    assert_eq!(s.ok(&["apply", "--force", "-s"]), "");
+    assert_eq!(fs::read(&live).unwrap(), jpeg);
+    assert!(s.json(&["apply", "--force"])["backup_id"].is_null());
+    assert_eq!(
+        s.json(&["list", "--modified-only"])[0]["patch_state"],
+        "enabled"
+    );
+    let backups = s.json(&["backup", "list"]);
+    assert_eq!(
+        backups[0]["artwork"]["icons"][0]["filename"],
+        "original.jpg"
+    );
+    assert_eq!(backups[0]["file_count"], 1);
+    assert!(s.ok(&["backup", "list"]).contains("librarycache"));
+    let report = s.json(&["backup", "restore", "--latest", "--force"]);
+    assert_eq!(report["restored_artwork_slots"], 1);
+    assert_eq!(fs::read(&live).unwrap(), original);
+    s.ok(&["artwork", "revert", "286", "icon"]);
+    assert!(!managed.exists());
+    s.ok(&["profile", "import", "icons.smf.zip", "imported"]);
+    assert_eq!(fs::read(managed).unwrap(), jpeg);
+    let report = s.json(&["--profile", "imported", "apply", "--force"]);
+    assert_eq!(report["artwork_changes"], diff["artwork_changes"]);
+    assert_eq!(fs::read(live).unwrap(), jpeg);
+}
+
+#[test]
 fn doctor_and_catalog_use_the_library_index_and_stable_core_sorts() {
     let s = library();
     let root = s.steam_root();

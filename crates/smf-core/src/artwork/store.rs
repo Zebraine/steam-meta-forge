@@ -6,12 +6,13 @@ use std::{
 };
 
 use image::{
-    ImageDecoder, ImageFormat, ImageReader, Limits,
+    ImageDecoder, ImageFormat, ImageReader, Limits, Rgb, RgbImage,
+    codecs::jpeg::JpegEncoder,
     codecs::png::{CompressionType, FilterType, PngEncoder},
 };
 use sha2::{Digest, Sha256};
 
-use super::{ArtworkFormat, ArtworkPatch};
+use super::{ArtworkFormat, ArtworkPatch, ArtworkSlot};
 use crate::{CoreError, atomic_write};
 
 pub(crate) const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
@@ -190,6 +191,30 @@ pub(crate) fn verify_image(
     Ok((image.width(), image.height()))
 }
 
+fn encode_icon(image: image::DynamicImage, output: &mut Vec<u8>) -> Result<(), CoreError> {
+    let (width, height) = (image.width(), image.height());
+    if u64::from(width) * u64::from(height) * 4 > MAX_ALLOC {
+        return Err(CoreError::InvalidArtwork(
+            "decoded icon exceeds 256 MiB limit".into(),
+        ));
+    }
+    let rgb = if image.color().has_alpha() {
+        let rgba = image.into_rgba8();
+        RgbImage::from_fn(width, height, |x, y| {
+            let [r, g, b, a] = rgba.get_pixel(x, y).0;
+            let alpha = u16::from(a);
+            let blend = |channel: u8, background: u16| {
+                ((u16::from(channel) * alpha + background * (255 - alpha) + 127) / 255) as u8
+            };
+            Rgb([blend(r, 0x1b), blend(g, 0x28), blend(b, 0x38)])
+        })
+    } else {
+        image.into_rgb8()
+    };
+    JpegEncoder::new_with_quality(output, 92).encode_image(&rgb)?;
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct ManagedArtworkStore {
     root: PathBuf,
@@ -206,13 +231,31 @@ impl ManagedArtworkStore {
         self.ingest_bytes(&read_image(source_path)?)
     }
 
+    pub fn ingest_file_for_slot(
+        &self,
+        slot: ArtworkSlot,
+        source_path: &Path,
+    ) -> Result<ArtworkPatch, CoreError> {
+        self.ingest_bytes_for_slot(slot, &read_image(source_path)?)
+    }
+
     pub fn ingest_bytes(&self, bytes: &[u8]) -> Result<ArtworkPatch, CoreError> {
+        self.ingest_bytes_for_slot(ArtworkSlot::Capsule, bytes)
+    }
+
+    pub fn ingest_bytes_for_slot(
+        &self,
+        slot: ArtworkSlot,
+        bytes: &[u8],
+    ) -> Result<ArtworkPatch, CoreError> {
         check_size(bytes.len() as u64)?;
         let format = image::guess_format(bytes)?;
         let reader = image_reader(bytes, format);
-        let mut png = Vec::new();
+        let mut encoded = Vec::new();
         let (format, stored, width, height) = match format {
-            ImageFormat::Png | ImageFormat::Jpeg => {
+            ImageFormat::Png | ImageFormat::Jpeg
+                if slot.is_grid() || format == ImageFormat::Jpeg =>
+            {
                 let (width, height) = reader.into_dimensions()?;
                 // into_dimensions checks the side limits but skips decode's allocation
                 // check. Only very large images can exceed it, even at 8 bytes/pixel.
@@ -225,20 +268,22 @@ impl ManagedArtworkStore {
                 }
                 (passthrough_format(bytes, format)?, bytes, width, height)
             }
-            ImageFormat::WebP | ImageFormat::Bmp | ImageFormat::Gif => {
+            ImageFormat::Png | ImageFormat::WebP | ImageFormat::Bmp | ImageFormat::Gif => {
                 let image = reader.decode()?;
-                image.write_with_encoder(PngEncoder::new_with_quality(
-                    &mut png,
-                    CompressionType::Fast,
-                    FilterType::Sub,
-                ))?;
-                check_size(png.len() as u64)?;
-                (
-                    ArtworkFormat::Png,
-                    png.as_slice(),
-                    image.width(),
-                    image.height(),
-                )
+                let (width, height) = (image.width(), image.height());
+                let format = if slot.is_icon() {
+                    encode_icon(image, &mut encoded)?;
+                    ArtworkFormat::Jpg
+                } else {
+                    image.write_with_encoder(PngEncoder::new_with_quality(
+                        &mut encoded,
+                        CompressionType::Fast,
+                        FilterType::Sub,
+                    ))?;
+                    ArtworkFormat::Png
+                };
+                check_size(encoded.len() as u64)?;
+                (format, encoded.as_slice(), width, height)
             }
             _ => {
                 return Err(CoreError::InvalidArtwork(

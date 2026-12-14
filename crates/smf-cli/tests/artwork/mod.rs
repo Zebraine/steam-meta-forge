@@ -38,17 +38,17 @@ fn selected_account_preview_diff_silent_apply_and_combined_restore() {
             .contains("my-art")
     );
     let list = s.json(&["artwork", "list", "286"]);
-    assert_eq!(list.as_array().unwrap().len(), 4);
-    assert_eq!(list[0]["slot"], "capsule");
-    assert_eq!(list[0]["custom_grid"], json!(grid.join("286p.jpg")));
-    assert_eq!(list[0]["profile_override"], edit["patch"]);
-    assert_eq!(list[0]["pending"], true);
+    assert_eq!(list.as_array().unwrap().len(), 5);
+    assert_eq!(list[1]["slot"], "capsule");
+    assert_eq!(list[1]["custom_grid"], json!(grid.join("286p.jpg")));
+    assert_eq!(list[1]["profile_override"], edit["patch"]);
+    assert_eq!(list[1]["pending"], true);
     assert_eq!(
         s.json(&["list", "--modified-only"])[0]["patch_state"],
         "pending"
     );
     let preview = s.json(&["inspect", "286"]);
-    assert_eq!(preview["artwork"]["capsule"], list[0]["effective_artwork"]);
+    assert_eq!(preview["artwork"]["capsule"], list[1]["effective_artwork"]);
     assert_eq!(preview["active_account"]["account_id"], "22");
     assert_eq!(preview["pending_artwork_changes"][0]["action"], "set");
     let shard = s.shard(0);
@@ -67,7 +67,7 @@ fn selected_account_preview_diff_silent_apply_and_combined_restore() {
     assert_eq!(fs::read(grid.join("286p.png")).unwrap(), bytes);
     assert!(!grid.join("286p.jpg").exists());
     assert_eq!(fs::read_dir(&other).unwrap().count(), 0);
-    assert_eq!(s.json(&["artwork", "list", "286"])[0]["pending"], false);
+    assert_eq!(s.json(&["artwork", "list", "286"])[1]["pending"], false);
     assert_eq!(s.json(&["diff"])["artwork_changes"], json!([]));
     assert!(s.json(&["apply", "--force"])["backup_id"].is_null());
     let backups = s.json(&["backup", "list"]);
@@ -102,7 +102,7 @@ fn zip_import_and_clear_revert_work_offline_and_with_selected_profiles() {
         .contains("--patches")
     );
     assert!(
-        s.fail(&["artwork", "set", "286", "icon", "source.bmp"])
+        s.fail(&["artwork", "set", "286", "unknown", "source.bmp"])
             .contains("capsule")
     );
     s.ok(&["artwork", "set", "286", "hero", "source.bmp"]);

@@ -210,16 +210,31 @@ pub fn list(ctx: &Context<'_>, args: ListArgs, out: Output<'_>) -> Result<(), Cl
     let installation = ctx.installation()?;
     let store = AppInfoStore::open(&installation.appinfo_path)?;
     let library = load_library(&installation)?;
+    let need_icons = out.json
+        || patches
+            .apps
+            .values()
+            .any(|p| p.enabled && p.artwork.contains_key(&ArtworkSlot::Icon));
     let mut catalog = AppCatalog::load_store(
         &store,
         &patches,
         Some(&library),
-        out.json.then_some(installation.librarycache_dir.as_path()),
+        need_icons.then_some(installation.librarycache_dir.as_path()),
         &ctx.languages(),
     )?;
     if patches.has_enabled_artwork() {
-        let account = resolve_steam_account(&installation.root, ctx.preferred_account_id())?;
-        catalog.set_grid_dir(account.map(|a| a.grid_dir), &patches);
+        let grid = if patches.has_enabled_grid_artwork() {
+            resolve_steam_account(&installation.root, ctx.preferred_account_id())?
+                .map(|a| a.grid_dir)
+        } else {
+            None
+        };
+        match &ctx.source {
+            PatchSource::Profile { store, .. } => {
+                catalog.set_artwork_context(store.artwork_store(), grid, &patches)
+            }
+            PatchSource::File(_) => catalog.set_grid_dir(grid, &patches),
+        }
     }
     let filter = CatalogFilter {
         query: args.query,

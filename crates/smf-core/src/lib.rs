@@ -23,10 +23,10 @@ pub use artwork::{
     ArtworkFormat, ArtworkPatch, ArtworkPlannedChange, ArtworkPreview, ArtworkSlot,
     CustomGridArtwork, ManagedArtworkStore, plan_artwork_apply,
 };
-pub use assets::{AppArtwork, resolve_app_artwork, resolve_app_icon};
+pub use assets::{AppArtwork, icon_target_path, resolve_app_artwork, resolve_app_icon};
 pub use backup::{
-    BackupArtworkRecord, BackupArtworkSlotRecord, BackupGridFileRecord, BackupManifest,
-    BackupMonolithicRecord, BackupShardRecord, RestoreReport, create_backup,
+    BackupArtworkRecord, BackupArtworkSlotRecord, BackupGridFileRecord, BackupIconRecord,
+    BackupManifest, BackupMonolithicRecord, BackupShardRecord, RestoreReport, create_backup,
     create_monolithic_backup, list_backups, restore_backup, restore_backup_to_store,
 };
 pub use catalog::{AppCatalog, AppCatalogEntry, CatalogFilter, CatalogSort, PatchState};

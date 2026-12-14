@@ -2,6 +2,7 @@ mod artwork;
 mod assets;
 mod bundles;
 mod catalog;
+mod icons;
 mod metadata;
 mod monolithic;
 mod patch;

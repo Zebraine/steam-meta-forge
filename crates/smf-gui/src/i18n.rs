@@ -78,6 +78,15 @@ impl Strings {
             CoreError::InvalidArtwork(message) if message.contains("32 MiB") => {
                 "图片超过 32 MiB 的大小限制。".into()
             }
+            CoreError::InvalidArtwork(message)
+                if message.ends_with("has no Steam icon hash in appinfo") =>
+            {
+                format!(
+                    "{} · {}",
+                    message.split_whitespace().nth(1).unwrap_or_default(),
+                    self.no_icon_hash
+                )
+            }
             CoreError::InvalidArtwork(message) => format!("图片无效 · {message}"),
             CoreError::Image(_) => {
                 "无法读取图片。请检查文件是否损坏，支持 PNG、JPEG、WebP、BMP 和 GIF。".into()
@@ -173,6 +182,7 @@ impl Strings {
     pub fn slot(&self, slot: smf_core::ArtworkSlot) -> &'static str {
         use smf_core::ArtworkSlot::*;
         match slot {
+            Icon => self.icon,
             Header => self.header,
             Hero => self.hero,
             Logo => self.logo,
@@ -327,13 +337,16 @@ strings! {
     duplicate_language: "This language already has a name. Edit the existing row.", "该语言已有名称，请编辑已有条目。";
     no_names: "No localized names in this cache.", "此缓存中没有本地化名称。";
     icon: "Icon", "图标";
+    icon_scope: "Overwrites Steam's local librarycache icon (affects all accounts). Steam may replace it after a cache refresh or game update; re-apply your profile or restore from Backups.", "覆写 Steam 本地 librarycache 图标缓存（对所有账号生效）。Steam 刷新缓存或游戏更新时可能被覆盖，重新应用 Profile 即可恢复，也可通过备份还原原图标。";
+    no_icon_hash: "This app has no Steam icon hash in appinfo", "该应用在 appinfo 中没有 Steam 图标哈希";
+    icon_cache: "librarycache", "图标缓存 (librarycache)";
     header: "Header", "页眉图";
     hero: "Hero", "背景图";
     logo: "Logo", "标志";
     capsule: "Capsule", "封面图";
     artwork: "Artwork", "封面图";
     steam_account: "Steam account", "Steam 账号";
-    no_account: "A Steam account is required to apply artwork.", "未检测到 Steam 账号，暂时无法应用图片。";
+    no_account: "Icons work without an account. Other artwork requires a Steam account.", "未检测到 Steam 账号。图标可以应用，其他图片需要账号。";
     account_auto: "Auto (Most Recent)", "自动（最近使用）";
     most_recent: "Most recent", "最近使用";
     account_hint: "Choose the account whose custom artwork you want to preview and update.", "选择要预览和更新自定义图片的 Steam 账号。";
@@ -350,8 +363,6 @@ strings! {
     grid_target: "Grid file", "目标图片文件";
     replaces: "Replaces", "替换原图";
     set_artwork: "Set", "设置";
-    changed_grid: "Changed grid files", "已更改的图片文件";
-    ready: "Ready", "可用";
     missing: "Missing", "缺失";
     review: "Review & Apply All…", "检查并应用全部更改…";
     no_changes: "No pending changes", "没有待应用的更改";

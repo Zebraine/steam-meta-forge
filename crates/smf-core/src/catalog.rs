@@ -6,8 +6,12 @@ use std::{
 use serde::Serialize;
 
 use crate::{
-    AppDetail, AppInfoStore, AppPatch, CoreError, PatchSet, SteamLibraryIndex, V42Store, VdfValue,
+    AppDetail, AppInfoStore, AppPatch, ArtworkPatch, ArtworkSlot, CoreError, ManagedArtworkStore,
+    PatchSet, SteamLibraryIndex, V42Store, VdfMap, VdfValue,
+    artwork::slot_change,
+    icon_target_path,
     metadata::{company, launch_maps},
+    patch::patched_vdf,
     resolve_app_icon,
 };
 
@@ -35,6 +39,10 @@ pub struct AppCatalogEntry {
     pub publisher: Option<String>,
     pub oslist: Option<String>,
     pub icon_path: Option<PathBuf>,
+    #[serde(skip)]
+    official_icon_path: Option<PathBuf>,
+    #[serde(skip)]
+    icon_hash: Option<String>,
     pub installed: bool,
     pub size_on_disk: Option<u64>,
     pub patch_state: PatchState,
@@ -42,6 +50,25 @@ pub struct AppCatalogEntry {
 }
 
 impl AppCatalogEntry {
+    // A metadata override can also replace common.icon. Project just that field
+    // when switching profiles without keeping every app's full VDF in the list.
+    fn icon_target(&self, cache: &Path, patch: &AppPatch) -> Option<PathBuf> {
+        let path = &["appinfo", "common", "icon"];
+        if patch.ops.is_empty() {
+            return icon_target_path(cache, self.appid, self.icon_hash.as_deref());
+        }
+        let mut raw = VdfMap::new();
+        if let Some(hash) = &self.icon_hash {
+            raw.set_path(path, VdfValue::String(hash.clone())).ok()?;
+        }
+        let updated = patched_vdf(&raw, patch).ok()?.unwrap_or(raw);
+        icon_target_path(
+            cache,
+            self.appid,
+            updated.get_path(path).and_then(VdfValue::as_str),
+        )
+    }
+
     fn update_patch_state(
         &mut self,
         patch: Option<&AppPatch>,
@@ -100,6 +127,8 @@ pub struct AppCatalog {
     entries: Vec<AppCatalogEntry>,
     launchable_count: usize,
     grid_dir: Option<PathBuf>,
+    librarycache_dir: Option<PathBuf>,
+    artwork_store: Option<ManagedArtworkStore>,
 }
 
 impl AppCatalog {
@@ -148,6 +177,9 @@ impl AppCatalog {
                     .and_then(VdfValue::as_str)
                     .is_some_and(|exe| !exe.trim().is_empty())
             });
+            let icon_hash = text("icon");
+            let official_icon_path =
+                librarycache_dir.and_then(|dir| resolve_app_icon(dir, appid, icon_hash));
             let mut entry = AppCatalogEntry {
                 appid,
                 shard: context.shard,
@@ -160,8 +192,9 @@ impl AppCatalog {
                 developer: company(&vdf, "developer").map(str::to_owned),
                 publisher: company(&vdf, "publisher").map(str::to_owned),
                 oslist: text("oslist").map(str::to_owned),
-                icon_path: librarycache_dir
-                    .and_then(|dir| resolve_app_icon(dir, appid, text("icon"))),
+                icon_path: official_icon_path.clone(),
+                official_icon_path,
+                icon_hash: icon_hash.map(str::to_owned),
                 installed: size_on_disk.is_some(),
                 size_on_disk,
                 patch_state: PatchState::None,
@@ -183,6 +216,8 @@ impl AppCatalog {
             entries,
             launchable_count,
             grid_dir: None,
+            librarycache_dir: librarycache_dir.map(Path::to_owned),
+            artwork_store: None,
         };
         catalog.refresh_patch_states(patches);
         Ok(catalog)
@@ -237,6 +272,16 @@ impl AppCatalog {
         entries
     }
 
+    pub fn set_artwork_context(
+        &mut self,
+        store: ManagedArtworkStore,
+        grid_dir: Option<PathBuf>,
+        patches: &PatchSet,
+    ) {
+        self.artwork_store = Some(store);
+        self.set_grid_dir(grid_dir, patches);
+    }
+
     pub fn set_grid_dir(&mut self, grid_dir: Option<PathBuf>, patches: &PatchSet) {
         self.grid_dir = grid_dir;
         self.refresh_patch_states(patches);
@@ -250,27 +295,65 @@ impl AppCatalog {
             let patch = pending
                 .next_if(|&(&id, _)| id == entry.appid)
                 .map(|(_, p)| p);
+            if patch.is_none() && entry.patch_state == PatchState::None {
+                continue;
+            }
+            let icon = patch
+                .filter(|p| p.enabled)
+                .and_then(|p| p.artwork.get(&ArtworkSlot::Icon));
+            let managed = match (icon, &self.artwork_store) {
+                (Some(ArtworkPatch::Set { sha256, format, .. }), Some(store)) => {
+                    store.existing_asset_path(sha256, *format).ok()
+                }
+                _ => None,
+            };
+            let target = managed
+                .as_ref()
+                .and(patch)
+                .and_then(|patch| entry.icon_target(self.librarycache_dir.as_deref()?, patch));
             entry.update_patch_state(patch, |patch| {
-                self.grid_dir.as_deref().is_none_or(|grid| {
-                    patch.artwork.iter().any(|(&slot, artwork)| {
-                        !matches!(
-                            crate::artwork::slot_change(grid, patch.appid, slot, artwork, None),
-                            Ok(None)
-                        )
-                    })
+                patch.artwork.iter().any(|(&slot, artwork)| {
+                    if (slot.is_icon() && target.is_none())
+                        || (slot.is_grid() && self.grid_dir.is_none())
+                    {
+                        return true;
+                    }
+                    !matches!(
+                        slot_change(
+                            self.grid_dir.as_deref(),
+                            target.as_deref(),
+                            patch.appid,
+                            slot,
+                            artwork,
+                            managed.as_deref().filter(|_| slot.is_icon())
+                        ),
+                        Ok(None)
+                    )
                 })
             });
+            entry.icon_path = managed.or_else(|| entry.official_icon_path.clone());
         }
     }
 
-    // A single artwork edit already compared the grid files while resolving the preview.
+    // A single artwork edit already compared the live files while resolving the preview.
     pub fn refresh_artwork_state(&mut self, detail: &AppDetail) {
         if let Ok(index) = self
             .entries
             .binary_search_by_key(&detail.appid, |e| e.appid)
         {
-            self.entries[index].update_patch_state(detail.patch.as_ref(), |_| {
-                detail.active_account.is_none() || !detail.pending_artwork_changes.is_empty()
+            let entry = &mut self.entries[index];
+            if detail
+                .patch
+                .as_ref()
+                .is_some_and(|p| p.enabled && p.artwork.contains_key(&ArtworkSlot::Icon))
+            {
+                entry.icon_path.clone_from(&detail.artwork.icon);
+            } else {
+                entry.icon_path.clone_from(&entry.official_icon_path);
+            }
+            entry.update_patch_state(detail.patch.as_ref(), |patch| {
+                (detail.active_account.is_none() && patch.has_grid_artwork())
+                    || !detail.pending_artwork_changes.is_empty()
             });
         }
     }

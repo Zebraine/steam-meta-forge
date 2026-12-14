@@ -151,9 +151,12 @@ impl GuiState {
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
         );
+        let effective_metadata = extract_metadata(detail.appid, &effective);
         let preview = ArtworkPreview::resolve(
             detail.appid,
             official,
+            &workspace.installation.librarycache_dir,
+            effective_metadata.icon.as_deref(),
             detail.active_account.clone(),
             patch,
             Some(&store.artwork_store()),
@@ -165,7 +168,7 @@ impl GuiState {
 
         detail.patch = patch.cloned();
         detail.pending_changes = diff_vdf(&detail.raw_vdf, &effective);
-        detail.effective_metadata = extract_metadata(detail.appid, &effective);
+        detail.effective_metadata = effective_metadata;
         detail.artwork = preview.artwork;
         detail.official_artwork = preview.official_artwork;
         detail.custom_grid = preview.custom_grid;

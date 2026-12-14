@@ -14,8 +14,22 @@ pub struct AppArtwork {
 }
 
 // Validate both separator styles even when reading another platform's cache.
-fn valid_component(part: &str) -> bool {
+pub(crate) fn valid_component(part: &str) -> bool {
     !matches!(part, "" | "." | "..") && !part.contains(['/', '\\', ':', '\0'])
+}
+
+pub fn icon_filename(icon_hash: Option<&str>) -> Option<String> {
+    let hash = icon_hash.filter(|s| valid_component(s))?;
+    Some(format!("{hash}.jpg"))
+}
+
+pub fn icon_target_path(
+    librarycache_dir: &Path,
+    appid: u32,
+    icon_hash: Option<&str>,
+) -> Option<PathBuf> {
+    let filename = icon_filename(icon_hash)?;
+    Some(librarycache_dir.join(appid.to_string()).join(filename))
 }
 
 fn relative_file(dir: &Path, value: &VdfValue) -> Option<PathBuf> {

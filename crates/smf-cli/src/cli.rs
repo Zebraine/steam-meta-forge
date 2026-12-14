@@ -150,9 +150,9 @@ pub struct ApplyArgs {
 
 #[derive(Subcommand)]
 pub enum ArtworkCommand {
-    /// Show current and effective artwork for all four slots.
+    /// Show current and effective artwork for all five slots.
     List { appid: u32 },
-    /// Copy a capsule, hero, logo or header image into the managed store.
+    /// Copy an icon, capsule, hero, logo or header image into the managed store.
     Set {
         appid: u32,
         slot: ArtworkSlot,

@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
+    path::Path,
 };
 
 use serde::Serialize;
@@ -10,8 +11,8 @@ use smf_vdf::{
 };
 
 use crate::{
-    AppPatch, ArtworkPlannedChange, CoreError, ManagedArtworkStore, PatchSet, SteamAccount,
-    patch::patched_vdf, plan_artwork_apply,
+    AppPatch, ArtworkPlannedChange, ArtworkSlot, CoreError, ManagedArtworkStore, PatchSet,
+    SteamAccount, patch::patched_vdf, plan_artwork_apply,
 };
 
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
@@ -129,32 +130,6 @@ impl ApplyPlan {
             .collect()
     }
 
-    pub(crate) fn include_artwork(
-        &mut self,
-        patches: &PatchSet,
-        account: &SteamAccount,
-        store: &ManagedArtworkStore,
-    ) -> Result<(), CoreError> {
-        self.artwork_account_id = Some(account.account_id.clone());
-        self.artwork_changes = plan_artwork_apply(Some(&account.grid_dir), patches, store)?;
-        let changed = self.changed_apps();
-        self.unchanged_apps.retain(|id| !changed.contains(id));
-        self.unchanged_apps.extend(
-            patches
-                .apps
-                .values()
-                .filter(|p| {
-                    p.enabled
-                        && p.ops.is_empty()
-                        && !p.artwork.is_empty()
-                        && !changed.contains(&p.appid)
-                })
-                .map(|p| p.appid),
-        );
-        self.unchanged_apps.sort_unstable();
-        Ok(())
-    }
-
     pub fn total_changed_shards(&self) -> usize {
         self.shards.len()
     }
@@ -168,6 +143,64 @@ impl ApplyPlan {
                 .map(|c| usize::from(c.target_path.is_some()) + c.remove_files.len())
                 .sum::<usize>()
     }
+}
+
+// The VDF pass already has each effective app in memory. Keep only the hashes
+// needed by icon overrides so a large appinfo.vdf is parsed just once.
+#[derive(Default)]
+pub(crate) struct MetadataPlan {
+    pub plan: ApplyPlan,
+    icon_hashes: BTreeMap<u32, String>,
+}
+
+pub(crate) struct ArtworkContext<'a> {
+    pub account: Option<SteamAccount>,
+    pub librarycache_dir: &'a Path,
+    pub assets: ManagedArtworkStore,
+}
+
+impl MetadataPlan {
+    fn new(version: AppInfoVersion) -> Self {
+        Self {
+            plan: ApplyPlan {
+                version,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn finish(
+        self,
+        patches: &PatchSet,
+        artwork: Option<&ArtworkContext<'_>>,
+    ) -> Result<ApplyPlan, CoreError> {
+        let mut plan = self.plan;
+        let Some(artwork) = artwork else {
+            patches.require_vdf_only()?;
+            return Ok(plan);
+        };
+        let account = artwork.account.as_ref();
+        plan.artwork_changes = plan_artwork_apply(
+            account.map(|a| a.grid_dir.as_path()),
+            artwork.librarycache_dir,
+            &self.icon_hashes,
+            patches,
+            &artwork.assets,
+        )?;
+        plan.artwork_account_id = account.map(|a| a.account_id.clone());
+        let changed = plan.changed_apps();
+        plan.unchanged_apps.retain(|id| !changed.contains(id));
+        plan.unchanged_apps.extend(
+            patches
+                .apps
+                .values()
+                .filter(|p| p.enabled && p.is_grid_only() && !changed.contains(&p.appid))
+                .map(|p| p.appid),
+        );
+        plan.unchanged_apps.sort_unstable();
+        Ok(plan)
+    }
 
     fn plan_app(
         &mut self,
@@ -177,11 +210,21 @@ impl ApplyPlan {
     ) -> Result<(), CoreError> {
         let appid = patch.appid;
         let Some(before) = before else {
-            self.skipped_missing_apps.push(appid);
+            self.plan.skipped_missing_apps.push(appid);
             return Ok(());
         };
-        let Some(updated_vdf) = patched_vdf(&before, patch)? else {
-            self.unchanged_apps.push(appid);
+        let updated = patched_vdf(&before, patch)?;
+        if patch.artwork.contains_key(&ArtworkSlot::Icon)
+            && let Some(hash) = updated
+                .as_ref()
+                .unwrap_or(&before)
+                .get_path(&["appinfo", "common", "icon"])
+                .and_then(VdfValue::as_str)
+        {
+            self.icon_hashes.insert(appid, hash.to_owned());
+        }
+        let Some(updated_vdf) = updated else {
+            self.plan.unchanged_apps.push(appid);
             return Ok(());
         };
         let app = AppPlan {
@@ -192,6 +235,7 @@ impl ApplyPlan {
         };
         match shard {
             Some(shard) => self
+                .plan
                 .shards
                 .entry(shard)
                 .or_insert_with(|| ShardPlan {
@@ -200,7 +244,7 @@ impl ApplyPlan {
                 })
                 .apps
                 .push(app),
-            None => self.monolithic_apps.push(app),
+            None => self.plan.monolithic_apps.push(app),
         }
         Ok(())
     }
@@ -208,21 +252,18 @@ impl ApplyPlan {
 
 pub fn plan_apply_store(store: &AppInfoStore, patches: &PatchSet) -> Result<ApplyPlan, CoreError> {
     patches.require_vdf_only()?;
-    plan_metadata(store, patches)
+    Ok(plan_metadata(store, patches)?.plan)
 }
 
 pub(crate) fn plan_metadata(
     store: &AppInfoStore,
     patches: &PatchSet,
-) -> Result<ApplyPlan, CoreError> {
+) -> Result<MetadataPlan, CoreError> {
     match store {
         AppInfoStore::V42(store) => plan_shards(store, patches),
         AppInfoStore::Monolithic(store) if patches.metadata_patches().next().is_none() => {
             patches.validate()?;
-            Ok(ApplyPlan {
-                version: store.version(),
-                ..ApplyPlan::default()
-            })
+            Ok(MetadataPlan::new(store.version()))
         }
         AppInfoStore::Monolithic(store) => plan_monolithic(&store.load()?, patches),
     }
@@ -231,12 +272,9 @@ pub(crate) fn plan_metadata(
 pub(crate) fn plan_monolithic(
     source: &MonolithicAppInfo,
     patches: &PatchSet,
-) -> Result<ApplyPlan, CoreError> {
+) -> Result<MetadataPlan, CoreError> {
     patches.validate()?;
-    let mut plan = ApplyPlan {
-        version: source.version(),
-        ..ApplyPlan::default()
-    };
+    let mut plan = MetadataPlan::new(source.version());
     for patch in patches.metadata_patches() {
         plan.plan_app(patch, None, source.parse_app(patch.appid)?)?;
     }
@@ -245,10 +283,10 @@ pub(crate) fn plan_monolithic(
 
 pub fn plan_apply(store: &V42Store, patches: &PatchSet) -> Result<ApplyPlan, CoreError> {
     patches.require_vdf_only()?;
-    plan_shards(store, patches)
+    Ok(plan_shards(store, patches)?.plan)
 }
 
-pub(crate) fn plan_shards(store: &V42Store, patches: &PatchSet) -> Result<ApplyPlan, CoreError> {
+pub(crate) fn plan_shards(store: &V42Store, patches: &PatchSet) -> Result<MetadataPlan, CoreError> {
     patches.validate()?;
     let mut by_shard = BTreeMap::<u8, Vec<&AppPatch>>::new();
     for patch in patches.metadata_patches() {
@@ -258,22 +296,24 @@ pub(crate) fn plan_shards(store: &V42Store, patches: &PatchSet) -> Result<ApplyP
             .push(patch);
     }
 
-    let mut plan = ApplyPlan::default();
+    let mut metadata = MetadataPlan::default();
     for (shard, patches) in by_shard {
         let source = match store.load_shard(shard) {
             Ok(source) => source,
             Err(VdfError::Io(err)) if err.kind() == io::ErrorKind::NotFound => {
-                plan.skipped_missing_apps
+                metadata
+                    .plan
+                    .skipped_missing_apps
                     .extend(patches.iter().map(|p| p.appid));
                 continue;
             }
             Err(err) => return Err(err.into()),
         };
         for patch in patches {
-            plan.plan_app(patch, Some(shard), source.parse_app(patch.appid)?)?;
+            metadata.plan_app(patch, Some(shard), source.parse_app(patch.appid)?)?;
         }
     }
-    plan.skipped_missing_apps.sort_unstable();
-    plan.unchanged_apps.sort_unstable();
-    Ok(plan)
+    metadata.plan.skipped_missing_apps.sort_unstable();
+    metadata.plan.unchanged_apps.sort_unstable();
+    Ok(metadata)
 }
