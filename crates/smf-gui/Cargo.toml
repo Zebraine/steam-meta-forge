@@ -1,0 +1,12 @@
+[package]
+name = "smf-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+smf-core = { path = "../smf-core" }
+
+[lints]
+workspace = true

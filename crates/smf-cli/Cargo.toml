@@ -1,0 +1,16 @@
+[package]
+name = "smf-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "smf"
+path = "src/main.rs"
+
+[dependencies]
+smf-core = { path = "../smf-core" }
+
+[lints]
+workspace = true

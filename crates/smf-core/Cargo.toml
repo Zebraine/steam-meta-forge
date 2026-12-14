@@ -1,0 +1,12 @@
+[package]
+name = "smf-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+smf-vdf = { path = "../smf-vdf" }
+
+[lints]
+workspace = true
