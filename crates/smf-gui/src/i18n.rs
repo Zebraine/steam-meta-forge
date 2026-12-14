@@ -294,14 +294,26 @@ impl Strings {
 
     pub fn apply_label(&self, n: usize) -> String {
         if self.zh() {
-            format!("{}  ·  {n} 个补丁", self.apply)
+            format!("{}  ·  {n} 项待应用", self.apply)
         } else {
-            format!(
-                "{}  ·  {n} {}",
-                self.apply,
-                if n == 1 { "patch" } else { "patches" }
-            )
+            format!("{}  ·  {n} pending", self.apply)
         }
+    }
+
+    pub fn apply_tooltip(&self, mut hint: String, unchanged: usize, skipped: usize) -> String {
+        if unchanged > 0 {
+            let label = if self.zh() {
+                "个已生效"
+            } else {
+                "already applied"
+            };
+            hint.push_str(&format!("  ·  {unchanged} {label}"));
+        }
+        if skipped > 0 {
+            let label = if self.zh() { "个已跳过" } else { "skipped" };
+            hint.push_str(&format!("  ·  {skipped} {label}"));
+        }
+        hint
     }
 
     pub fn warning_running(&self, count: usize) -> String {
@@ -723,6 +735,30 @@ mod tests {
         }
         assert!(EN.localized_hint.contains("client language"));
         assert!(ZH.localized_hint.contains("schinese"));
+    }
+
+    #[test]
+    fn apply_label_counts_pending_apps_and_tooltip_preserves_the_shortcut() {
+        for (s, label, applied, skipped) in [
+            (&EN, "Apply  ·  1 pending", "2 already applied", "3 skipped"),
+            (&ZH, "应用  ·  1 项待应用", "2 个已生效", "3 个已跳过"),
+        ] {
+            assert_eq!(s.apply_label(1), label);
+            let hint = format!("{}  ·  Ctrl+Shift+A", s.apply_hint);
+            assert_eq!(s.apply_tooltip(hint.clone(), 0, 0), hint);
+            assert_eq!(
+                s.apply_tooltip(hint.clone(), 2, 0),
+                format!("{hint}  ·  {applied}")
+            );
+            assert_eq!(
+                s.apply_tooltip(hint.clone(), 0, 3),
+                format!("{hint}  ·  {skipped}")
+            );
+            assert_eq!(
+                s.apply_tooltip(hint.clone(), 2, 3),
+                format!("{hint}  ·  {applied}  ·  {skipped}")
+            );
+        }
     }
 
     #[test]

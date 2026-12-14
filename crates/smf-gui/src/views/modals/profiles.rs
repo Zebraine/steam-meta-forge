@@ -191,7 +191,7 @@ impl LibraryBrowser {
             return;
         };
         let Some(form) = &manager.form else { return };
-        let store = library.workspace.profiles.clone();
+        let workspace = library.workspace.clone();
         let action = form.action.clone();
         let id = form.id.value(cx);
         let name = form.name.value(cx);
@@ -210,19 +210,17 @@ impl LibraryBrowser {
         self.modal_job(
             self.strings.updating,
             true,
-            move || action.execute(s, &store, &id, &name, &file, overwrite),
+            move || {
+                action
+                    .execute(s, &workspace.profiles, &id, &name, &file, overwrite)
+                    .map(|profiles| profiles.with_pending_apply(&workspace))
+            },
             move |view, profiles, cx| {
                 if let Some(Panel::Profiles(manager)) = view.modal.as_mut().map(|m| &mut m.panel) {
                     manager.form = None;
                     manager.success = Some(success.into());
                 }
-                if let Some(library) = &mut view.state.library
-                    && library.profiles.active_profile_id == profiles.active_profile_id
-                    && library.profiles.patches == profiles.patches
-                {
-                    library.profiles.summaries = profiles.summaries;
-                } else {
-                    view.state.set_profiles(profiles);
+                if view.state.set_profiles(profiles) {
                     view.reveal_selection();
                     view.load_detail(cx);
                 }

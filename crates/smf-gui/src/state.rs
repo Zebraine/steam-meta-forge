@@ -1,9 +1,9 @@
 use crate::i18n::Strings;
-use std::sync::Arc;
+use std::{collections::BTreeSet, sync::Arc};
 
 use smf_core::{
-    AppCatalog, AppCatalogEntry, AppDetail, AppInfoVersion, ArtworkPreview, CatalogFilter,
-    CatalogSort, PatchSet, ProfileStore, ProfileSummary, SmfWorkspace, SteamAccount,
+    AppCatalog, AppCatalogEntry, AppDetail, AppInfoVersion, ApplyPlan, ArtworkPreview,
+    CatalogFilter, CatalogSort, PatchSet, ProfileStore, ProfileSummary, SmfWorkspace, SteamAccount,
     SteamInstallation, apply_app_patch, diff_vdf, extract_metadata, resolve_app_artwork,
 };
 
@@ -35,6 +35,13 @@ pub struct Profiles {
 }
 
 impl Profiles {
+    pub fn with_pending_apply(self, workspace: &SmfWorkspace) -> ProfileUpdate {
+        ProfileUpdate {
+            pending_apply: PendingApplyState::from_workspace(workspace, &self.patches),
+            profiles: self,
+        }
+    }
+
     pub fn set_patches(&mut self, patches: PatchSet) {
         if let Some(summary) = self
             .summaries
@@ -58,10 +65,84 @@ impl Profiles {
     }
 }
 
+pub struct ProfileUpdate {
+    pub profiles: Profiles,
+    pub pending_apply: PendingApplyState,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PendingApplyState {
+    pub pending_apps: BTreeSet<u32>,
+    pub unchanged_apps: BTreeSet<u32>,
+    pub skipped_apps: BTreeSet<u32>,
+}
+
+impl PendingApplyState {
+    pub fn from_plan(plan: &ApplyPlan) -> Self {
+        // Match ApplyPlan::total_changed_apps even when VDF and several slots change together.
+        let pending_apps = plan
+            .shards
+            .values()
+            .flat_map(|shard| &shard.apps)
+            .chain(&plan.monolithic_apps)
+            .map(|app| app.appid)
+            .chain(plan.artwork_changes.iter().map(|change| change.appid))
+            .collect();
+        Self {
+            pending_apps,
+            unchanged_apps: plan.unchanged_apps.iter().copied().collect(),
+            skipped_apps: plan.skipped_missing_apps.iter().copied().collect(),
+        }
+    }
+
+    pub fn from_workspace(workspace: &SmfWorkspace, patches: &PatchSet) -> Self {
+        match workspace.plan_apply(patches) {
+            Ok(plan) => Self::from_plan(&plan),
+            // Keep the library usable and point users to Apply for the planning error.
+            Err(_) => Self {
+                pending_apps: patches
+                    .apps
+                    .values()
+                    .filter(|patch| patch.enabled && patch.patch_count() > 0)
+                    .map(|patch| patch.appid)
+                    .collect(),
+                ..Self::default()
+            },
+        }
+    }
+
+    pub fn update_app(&mut self, detail: &AppDetail) {
+        let id = detail.appid;
+        self.pending_apps.remove(&id);
+        self.unchanged_apps.remove(&id);
+        self.skipped_apps.remove(&id);
+        if detail.patch.as_ref().is_some_and(|patch| patch.enabled) {
+            if !detail.pending_changes.is_empty() || !detail.pending_artwork_changes.is_empty() {
+                self.pending_apps.insert(id);
+            } else {
+                self.unchanged_apps.insert(id);
+            }
+        }
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending_apps.len()
+    }
+
+    pub fn unchanged_count(&self) -> usize {
+        self.unchanged_apps.len()
+    }
+
+    pub fn skipped_count(&self) -> usize {
+        self.skipped_apps.len()
+    }
+}
+
 #[derive(Clone)]
 pub struct LibrarySnapshot {
     pub workspace: Arc<SmfWorkspace>,
     pub profiles: Profiles,
+    pub pending_apply: PendingApplyState,
     pub catalog: Arc<AppCatalog>,
     pub accounts: Vec<SteamAccount>,
 }
@@ -176,7 +257,8 @@ impl GuiState {
         detail.custom_grid = preview.custom_grid;
         detail.pending_artwork_changes = preview.pending_artwork_changes;
         detail.effective_vdf = effective;
-        Arc::make_mut(&mut library.catalog).refresh_patch_states(&updated);
+        library.pending_apply.update_app(detail);
+        Arc::make_mut(&mut library.catalog).refresh_artwork_state(detail);
         profiles.set_patches(updated);
         self.refilter(false);
         Ok(true)
@@ -202,9 +284,12 @@ impl GuiState {
         self.finish_loading();
     }
 
-    pub fn finish_artwork(&mut self, snapshot: LibrarySnapshot, detail: AppDetail) {
-        self.library = Some(snapshot);
+    pub fn finish_artwork(&mut self, profiles: Profiles, detail: AppDetail) {
         self.loading = None;
+        let Some(library) = &mut self.library else {
+            return;
+        };
+        library.edit_artwork(profiles, &detail);
         // Only patch-based filtering and ordering can change after an artwork edit.
         if self.filter.modified_only || self.filter.sort_by == CatalogSort::ModifiedFirst {
             self.refilter(false);
@@ -232,12 +317,25 @@ impl GuiState {
         }
     }
 
-    pub fn set_profiles(&mut self, profiles: Profiles) {
-        if let Some(library) = &mut self.library {
-            Arc::make_mut(&mut library.catalog).refresh_patch_states(&profiles.patches);
-            library.profiles = profiles;
+    /// Returns whether the active profile changed and its detail needs reloading.
+    pub fn set_profiles(&mut self, update: ProfileUpdate) -> bool {
+        let Some(library) = &mut self.library else {
+            return false;
+        };
+        let profiles = update.profiles;
+        library.pending_apply = update.pending_apply;
+        if library.profiles.active_profile_id == profiles.active_profile_id
+            && library.profiles.patches == profiles.patches
+        {
+            // A manager action on another profile must preserve the open app's drafts.
+            library.profiles.summaries = profiles.summaries;
+            self.loading = None;
+            return false;
         }
+        Arc::make_mut(&mut library.catalog).refresh_patch_states(&profiles.patches);
+        library.profiles = profiles;
         self.finish_loading();
+        true
     }
 
     fn finish_loading(&mut self) {

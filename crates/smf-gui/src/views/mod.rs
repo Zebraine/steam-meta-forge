@@ -195,10 +195,13 @@ impl LibraryBrowser {
         if self.state.loading.is_some() || id == library.profiles.active_profile_id {
             return;
         }
-        let store = library.workspace.profiles.clone();
+        let workspace = library.workspace.clone();
         self.state.start_loading(Loading::SwitchProfile);
         cx.notify();
-        let change = cx.background_spawn(async move { load_profiles(&store, Some(id)) });
+        let change = cx.background_spawn(async move {
+            load_profiles(&workspace.profiles, Some(id))
+                .map(|profiles| profiles.with_pending_apply(&workspace))
+        });
         cx.spawn(async move |view, cx| {
             let result = change.await;
             _ = view.update(cx, |view, cx| {
@@ -266,13 +269,14 @@ impl LibraryBrowser {
     }
 
     fn edit_artwork(&mut self, slot: ArtworkSlot, edit: ArtworkEdit, cx: &mut Context<Self>) {
-        let (Some(library), Some(appid)) = (self.state.library.clone(), self.state.selected_appid)
-        else {
+        let (Some(library), Some(appid)) = (&self.state.library, self.state.selected_appid) else {
             return;
         };
         if self.picking_artwork || self.state.loading.is_some() || self.modal.is_some() {
             return;
         }
+        let workspace = library.workspace.clone();
+        let profiles = library.profiles.clone();
         let detail = self.state.selected_detail.clone();
         self.state.start_loading(Loading::Artwork);
         self.editors.artwork_timer = None;
@@ -281,7 +285,9 @@ impl LibraryBrowser {
         let s = self.strings;
         cx.spawn(async move |view, cx| {
             let result = cx
-                .background_spawn(async move { library.edit_artwork(appid, slot, edit, detail, s) })
+                .background_spawn(async move {
+                    profiles.save_artwork(&workspace, appid, slot, edit, detail, s)
+                })
                 .await;
             _ = view.update(cx, |view, cx| {
                 view.state.loading = None;
@@ -292,9 +298,9 @@ impl LibraryBrowser {
                             view.editors.artwork_feedback = Some(Err(error));
                         }
                     }
-                    Ok((library, detail)) => {
+                    Ok((profiles, detail)) => {
                         let previous = view.state.selected_appid;
-                        view.state.finish_artwork(library, detail);
+                        view.state.finish_artwork(profiles, detail);
                         view.reveal_selection();
                         if view.state.selected_appid != previous {
                             view.load_detail(cx);

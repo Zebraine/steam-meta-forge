@@ -6,7 +6,7 @@ use smf_core::{
     default_config_dir, discover_steam_accounts, resolve_steam_installation,
 };
 
-use crate::state::{LibrarySnapshot, Profiles};
+use crate::state::{LibrarySnapshot, ProfileUpdate, Profiles};
 
 #[derive(Clone, Parser)]
 #[command(
@@ -80,13 +80,17 @@ impl Options {
             .or_else(|| installations.first().cloned())
             .ok_or(CoreError::SteamNotFound)?;
         let workspace = SmfWorkspace::open(installation, store.config_root(), backups)?;
-        let profiles = load_profiles(&workspace.profiles, None)?;
+        let ProfileUpdate {
+            profiles,
+            pending_apply,
+        } = load_profiles(&workspace.profiles, None)?.with_pending_apply(&workspace);
         let catalog = workspace.load_catalog(&profiles.patches)?;
         let accounts = discover_steam_accounts(&workspace.installation.root)?;
         Ok(LibrarySnapshot {
             workspace: Arc::new(workspace),
             accounts,
             profiles,
+            pending_apply,
             catalog: Arc::new(catalog),
         })
     }

@@ -52,9 +52,9 @@ impl LibraryBrowser {
 
     pub(super) fn top_bar(&self, compact: bool, cx: &Context<Self>) -> Div {
         let p = self.palette;
-        let tip = self.shortcut_tip(ShortcutAction::OpenApply);
         let state = &self.state;
-        let profiles = state.library.as_ref().map(|l| &l.profiles);
+        let library = state.library.as_ref();
+        let profiles = library.map(|l| &l.profiles);
         let profile_name = profiles.map_or("—", |s| s.patches.name.as_str());
         let profile_items = profiles
             .into_iter()
@@ -130,10 +130,13 @@ impl LibraryBrowser {
                 p.warning,
             )
         };
-        let enabled = profiles
-            .and_then(|s| s.summaries.iter().find(|p| p.active))
-            .map_or(0, |s| s.enabled_app_count);
-        let patch_color = if enabled > 0 { p.enabled } else { p.secondary };
+        let pending = library.map_or(0, |l| l.pending_apply.pending_count());
+        let patch_color = if pending > 0 { p.enabled } else { p.secondary };
+        let tip = self.strings.apply_tooltip(
+            self.shortcut_tip(ShortcutAction::OpenApply),
+            library.map_or(0, |l| l.pending_apply.unchanged_count()),
+            library.map_or(0, |l| l.pending_apply.skipped_count()),
+        );
         let unavailable = state.loading.is_some() || profiles.is_none();
         let (mode_icon, mode_tip) = match p.appearance {
             ThemeAppearance::Dark => (IconName::Sun, self.strings.switch_to_light),
@@ -222,7 +225,7 @@ impl LibraryBrowser {
                     .bg(patch_color.opacity(0.1))
                     .text_color(patch_color)
                     .child(icon(IconName::Replace, patch_color, 14.))
-                    .child(self.strings.apply_label(enabled)),
+                    .child(self.strings.apply_label(pending)),
             )
             .child(
                 Button::new("toggle-appearance")

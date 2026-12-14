@@ -12,24 +12,24 @@ use crate::{
     state::{LibrarySnapshot, Profiles},
 };
 
-impl LibrarySnapshot {
-    // Keep image decoding, asset verification and the catalog's grid checks off the UI thread.
-    pub fn edit_artwork(
+impl Profiles {
+    // Keep image decoding, asset verification and grid checks off the UI thread.
+    pub fn save_artwork(
         mut self,
+        workspace: &SmfWorkspace,
         appid: u32,
         slot: ArtworkSlot,
         edit: ArtworkEdit,
         selected_detail: Option<AppDetail>,
         s: &Strings,
     ) -> Result<(Self, AppDetail), String> {
-        let store = &self.workspace.profiles;
-        let id = &self.profiles.active_profile_id;
+        let store = &workspace.profiles;
+        let id = &self.active_profile_id;
         let mut selected_detail = selected_detail.filter(|d| d.appid == appid);
         if slot.is_icon() && matches!(edit, ArtworkEdit::Set(_)) {
             if selected_detail.is_none() {
-                selected_detail = self
-                    .workspace
-                    .load_app_detail(appid, &self.profiles.patches)
+                selected_detail = workspace
+                    .load_app_detail(appid, &self.patches)
                     .map_err(|e| s.error(&e))?;
             }
             let detail = selected_detail.as_ref().ok_or(s.cache_missing)?;
@@ -38,7 +38,7 @@ impl LibrarySnapshot {
             }
         }
         let patches = store
-            .edit_active_artwork(id, &self.profiles.patches, appid, slot, edit)
+            .edit_active_artwork(id, &self.patches, appid, slot, edit)
             .map_err(|e| s.error(&e))?
             .ok_or(s.profile_changed)?;
         let detail = if let Some(mut detail) = selected_detail {
@@ -47,7 +47,7 @@ impl LibrarySnapshot {
             let preview = ArtworkPreview::resolve(
                 appid,
                 detail.official_artwork,
-                &self.workspace.installation.librarycache_dir,
+                &workspace.installation.librarycache_dir,
                 detail.effective_metadata.icon.as_deref(),
                 detail.active_account,
                 patch,
@@ -62,14 +62,22 @@ impl LibrarySnapshot {
             detail.pending_artwork_changes = preview.pending_artwork_changes;
             detail
         } else {
-            self.workspace
+            workspace
                 .load_app_detail(appid, &patches)
                 .map_err(|e| s.error(&e))?
                 .ok_or(s.cache_missing)?
         };
-        self.profiles.set_patches(patches);
-        Arc::make_mut(&mut self.catalog).refresh_artwork_state(&detail);
+        self.set_patches(patches);
         Ok((self, detail))
+    }
+}
+
+impl LibrarySnapshot {
+    // Publish the saved edit in place so the worker never copies the catalog or AppID sets.
+    pub fn edit_artwork(&mut self, profiles: Profiles, detail: &AppDetail) {
+        self.profiles = profiles;
+        self.pending_apply.update_app(detail);
+        Arc::make_mut(&mut self.catalog).refresh_artwork_state(detail);
     }
 }
 

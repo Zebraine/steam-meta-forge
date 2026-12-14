@@ -23,7 +23,7 @@ use crate::{
         pending_count, restored_files, version_label,
     },
     loader::{Options, load_profiles, save_settings, settings_require_reload},
-    workflow::{ArtworkEdit, apply_reviewed, tests::PNG},
+    workflow::{ArtworkEdit, ProfileAction, apply_reviewed, tests::PNG},
 };
 
 fn app_map(name: &str, kind: &str) -> VdfMap {
@@ -135,6 +135,10 @@ fn loaded(options: Options) -> GuiState {
 
 fn ids(state: &GuiState) -> Vec<u32> {
     state.filtered_entries().map(|e| e.appid).collect()
+}
+
+fn pending_apply(state: &GuiState) -> &PendingApplyState {
+    &state.library.as_ref().unwrap().pending_apply
 }
 
 #[test]
@@ -270,7 +274,12 @@ fn switching_profile_persists_and_rebuilds_details_and_filtered_badges() {
     let original = fs::read(ws.store.v42().unwrap().shard_path(2)).unwrap();
     state.selected_detail = ws.load_app_detail(87, &library.profiles.patches).unwrap();
     state.select_tab(DetailTab::Metadata);
-    state.set_profiles(load_profiles(&ws.profiles, Some("preview".into())).unwrap());
+    let switch = |id: &str| {
+        load_profiles(&ws.profiles, Some(id.into()))
+            .map(|profiles| profiles.with_pending_apply(&ws))
+    };
+    assert!(state.set_profiles(switch("preview").unwrap()));
+    assert_eq!(pending_apply(&state).pending_count(), 1);
     assert_eq!(ws.profiles.active_profile_id().unwrap(), "preview");
     assert!(state.selected_detail.is_none());
     assert_eq!(state.active_tab, DetailTab::Metadata);
@@ -302,15 +311,52 @@ fn switching_profile_persists_and_rebuilds_details_and_filtered_badges() {
             .iter()
             .any(|field| field.original.is_none() && field.effective.as_deref() == Some("Custom"))
     );
-    assert!(load_profiles(&ws.profiles, Some("missing".into())).is_err());
+    assert!(switch("missing").is_err());
     assert_eq!(ws.profiles.active_profile_id().unwrap(), "preview");
-    state.set_profiles(load_profiles(&ws.profiles, Some("default".into())).unwrap());
+    assert!(state.set_profiles(switch("default").unwrap()));
+    assert_eq!(pending_apply(&state).pending_count(), 0);
     assert!(ids(&state).is_empty());
     assert_eq!(state.selected_appid, None);
     assert_eq!(
         fs::read(ws.store.v42().unwrap().shard_path(2)).unwrap(),
         original
     );
+}
+
+#[test]
+fn profile_manager_refreshes_pending_on_import_clone_and_switch() {
+    let (temp, options) = fixture();
+    let mut state = editable(options);
+    let ws = state.library.as_ref().unwrap().workspace.clone();
+    let export = temp.path().join("preview.json");
+    ws.profiles.export_profile("preview", &export).unwrap();
+    let run = |action: ProfileAction, id: &str| {
+        action
+            .execute(&EN, &ws.profiles, id, "", export.to_str().unwrap(), true)
+            .unwrap()
+            .with_pending_apply(&ws)
+    };
+    assert!(state.set_profiles(run(ProfileAction::Import, "default")));
+    assert_eq!(pending_apply(&state).pending_count(), 1);
+
+    // The active profile stays the same during Clone, but Steam's cache may have changed.
+    let mut app = app_map("Edited", "Tool");
+    app.set_path(
+        &["appinfo", "common", "name_localized", "english"],
+        VdfValue::String("Custom".into()),
+    )
+    .unwrap();
+    write_app_map(&ws.installation.root, 87, &app);
+    assert!(!state.set_profiles(run(ProfileAction::Clone("default".into()), "copy")));
+    let pending = pending_apply(&state);
+    assert_eq!(pending.pending_count(), 0);
+    assert_eq!(pending.unchanged_count(), 1);
+
+    write_app(&ws.installation.root, 87, "zulu", "Tool");
+    assert!(state.set_profiles(run(ProfileAction::Switch("copy".into()), "")));
+    let pending = pending_apply(&state);
+    assert_eq!(pending.pending_apps, BTreeSet::from([87]));
+    assert_eq!(pending.unchanged_count(), 0);
 }
 
 #[test]
@@ -427,6 +473,91 @@ fn editable(options: Options) -> GuiState {
 }
 
 #[test]
+fn note_only_and_missing_apps_are_not_pending_and_launch_edits_use_cached_detail() {
+    let (_temp, options) = fixture();
+    let store = options.profile_store().unwrap();
+    let mut patches = store.load_active_profile().unwrap();
+    patches.app_mut(87).note = Some("Keep the original launcher".into());
+    patches.set_field(999, ["name"], PatchValue::String("Missing".into()));
+    store.save_profile("default", &patches).unwrap();
+    let mut state = editable(options);
+    let library = state.library.as_ref().unwrap();
+    let ws = &library.workspace;
+    assert_eq!(ws.plan_apply(&patches).unwrap().total_changed_apps(), 0);
+    assert_eq!(library.pending_apply.pending_count(), 0);
+    assert_eq!(library.pending_apply.unchanged_apps, BTreeSet::from([87]));
+    assert_eq!(library.pending_apply.skipped_apps, BTreeSet::from([999]));
+
+    // A fresh plan would now skip 87. Both edits must use the loaded AppDetail.
+    fs::remove_file(ws.store.v42().unwrap().shard_path(shard_index_for_app(87))).unwrap();
+    for changed in [true, false] {
+        state
+            .mutate_active_profile(&EN, |patches, app| {
+                let mut entries = app.metadata.launch_entries.clone();
+                if changed {
+                    entries[0].executable = "new.sh".into();
+                }
+                save_launch_entries(patches, app, entries);
+                Ok(())
+            })
+            .unwrap();
+        let pending = pending_apply(&state);
+        assert_eq!(pending.pending_count(), usize::from(changed));
+        assert_eq!(pending.unchanged_count(), usize::from(!changed));
+        assert_eq!(pending.skipped_apps, BTreeSet::from([999]));
+    }
+}
+
+#[test]
+fn failed_planning_keeps_only_enabled_nonempty_patches_pending() {
+    let (_temp, options) = fixture();
+    let store = options.profile_store().unwrap();
+    let mut patches = store.load_active_profile().unwrap();
+    patches.set_artwork(87, ArtworkSlot::Hero, smf_core::ArtworkPatch::Clear);
+    patches.app_mut(142).note = Some("No operations".into());
+    patches.set_field(286, ["name"], PatchValue::String("Disabled".into()));
+    patches.set_app_enabled(286, false);
+    store.save_profile("default", &patches).unwrap();
+    let library = loaded(options).library.unwrap();
+    assert!(matches!(
+        library.workspace.plan_apply(&patches),
+        Err(smf_core::CoreError::SteamAccountNotFound(_))
+    ));
+    assert_eq!(library.pending_apply.pending_apps, BTreeSet::from([87]));
+    assert_eq!(library.pending_apply.unchanged_count(), 0);
+    assert_eq!(library.pending_apply.skipped_count(), 0);
+}
+
+fn assert_applied_after_reload(options: &Options) {
+    let library = loaded(options.clone()).library.unwrap();
+    let plan = library
+        .workspace
+        .plan_apply(&library.profiles.patches)
+        .unwrap();
+    assert_eq!(plan.total_changed_apps(), 0);
+    assert_eq!(library.pending_apply.pending_count(), 0);
+    assert_eq!(library.pending_apply.unchanged_count(), 1);
+    assert_eq!(library.pending_apply.unchanged_apps, BTreeSet::from([87]));
+}
+
+fn edit_artwork(state: &mut GuiState, slot: ArtworkSlot, edit: ArtworkEdit) {
+    let library = state.library.as_ref().unwrap();
+    let (profiles, detail) = library
+        .profiles
+        .clone()
+        .save_artwork(
+            &library.workspace,
+            state.selected_appid.unwrap(),
+            slot,
+            edit,
+            state.selected_detail.clone(),
+            &EN,
+        )
+        .unwrap();
+    state.finish_artwork(profiles, detail);
+}
+
+#[test]
 fn icon_info_and_missing_hash_guard_are_localized_and_do_not_save_an_override() {
     let zh = crate::i18n::tr(smf_core::UiLanguage::ZhCn);
     assert_eq!(
@@ -457,8 +588,10 @@ fn icon_info_and_missing_hash_guard_are_localized_and_do_not_save_an_override() 
     fs::write(&image, PNG).unwrap();
     for s in [&EN, zh] {
         let error = library
+            .profiles
             .clone()
-            .edit_artwork(
+            .save_artwork(
+                &library.workspace,
                 87,
                 ArtworkSlot::Icon,
                 ArtworkEdit::Set(image.clone()),
@@ -493,15 +626,12 @@ fn icon_edit_and_revert_update_both_previews_and_review_without_an_account() {
     let mut state = editable(options);
     let image = temp.path().join("icon.png");
     fs::write(&image, PNG).unwrap();
-    let detail = state.selected_detail.take().unwrap();
-    assert!(can_modify_artwork(&detail, Icon));
-    assert_eq!(artwork_status(&detail, Icon), ArtworkStatus::Official);
-    let library = state.library.take().unwrap();
-    let (library, detail) = library
-        .edit_artwork(87, Icon, ArtworkEdit::Set(image), Some(detail), &EN)
-        .unwrap();
-    state.finish_artwork(library, detail);
-    let detail = state.selected_detail.take().unwrap();
+    let detail = state.selected_detail.as_ref().unwrap();
+    assert!(can_modify_artwork(detail, Icon));
+    assert_eq!(artwork_status(detail, Icon), ArtworkStatus::Official);
+    edit_artwork(&mut state, Icon, ArtworkEdit::Set(image));
+    assert_eq!(pending_apply(&state).pending_count(), 1);
+    let detail = state.selected_detail.as_ref().unwrap();
     let managed = detail.artwork.icon.clone().unwrap();
     assert_eq!(managed.extension().unwrap(), "jpg");
     assert_eq!(
@@ -513,10 +643,10 @@ fn icon_edit_and_revert_update_both_previews_and_review_without_an_account() {
             .as_ref(),
         Some(&managed)
     );
-    assert_eq!(artwork_status(&detail, Icon), ArtworkStatus::PendingCustom);
-    assert_eq!(pending_count(&detail), 1);
-    assert!(artwork_tooltip(&detail, Icon, &EN).contains("librarycache"));
-    let library = state.library.take().unwrap();
+    assert_eq!(artwork_status(detail, Icon), ArtworkStatus::PendingCustom);
+    assert_eq!(pending_count(detail), 1);
+    assert!(artwork_tooltip(detail, Icon, &EN).contains("librarycache"));
+    let library = state.library.as_ref().unwrap();
     let ws = &library.workspace;
     let patches = &library.profiles.patches;
     let plan = ws.plan_apply(patches).unwrap();
@@ -552,9 +682,10 @@ fn icon_edit_and_revert_update_both_previews_and_review_without_an_account() {
         1
     );
     assert_eq!(fs::read(&live).unwrap(), b"original");
-    let (library, reverted) = library
-        .edit_artwork(87, Icon, ArtworkEdit::Revert, Some(detail), &EN)
-        .unwrap();
+    edit_artwork(&mut state, Icon, ArtworkEdit::Revert);
+    let library = state.library.unwrap();
+    let reverted = state.selected_detail.unwrap();
+    assert_eq!(library.pending_apply.pending_count(), 0);
     assert_eq!(reverted.artwork.icon.as_ref(), Some(&live));
     assert_eq!(library.catalog.entries()[0].icon_path, Some(live));
     assert_eq!(artwork_status(&reverted, Icon), ArtworkStatus::Official);
@@ -580,44 +711,30 @@ fn artwork_previews_and_counts_follow_the_profile_even_after_metadata_edits() {
     assert_eq!(artwork_status(detail, Header), ArtworkStatus::Official);
     assert_eq!(artwork_status(detail, Hero), ArtworkStatus::Custom);
     assert_eq!(detail.artwork.hero.as_ref(), Some(&custom));
-    let library = state.library.take().unwrap();
-    let (library, cleared) = library
-        .edit_artwork(
-            87,
-            Hero,
-            ArtworkEdit::Clear,
-            state.selected_detail.take(),
-            &EN,
-        )
-        .unwrap();
-    assert_eq!(artwork_status(&cleared, Hero), ArtworkStatus::PendingClear);
+    edit_artwork(&mut state, Hero, ArtworkEdit::Clear);
+    let cleared = state.selected_detail.as_ref().unwrap();
+    assert_eq!(artwork_status(cleared, Hero), ArtworkStatus::PendingClear);
     assert_eq!(cleared.artwork.hero.as_ref(), Some(&official));
-    assert_eq!(pending_count(&cleared), 1);
+    assert_eq!(pending_count(cleared), 1);
     assert!(artwork_change(&cleared.pending_artwork_changes[0], &EN).contains("87_hero.jpg"));
     let image = temp.path().join("logo.png");
     fs::write(&image, PNG).unwrap();
-    let (library, preview) = library
-        .edit_artwork(
-            87,
-            Logo,
-            ArtworkEdit::Set(image.clone()),
-            Some(cleared),
-            &EN,
-        )
-        .unwrap();
+    edit_artwork(&mut state, Logo, ArtworkEdit::Set(image.clone()));
+    let preview = state.selected_detail.as_ref().unwrap();
     fs::remove_file(&image).unwrap();
     let managed = preview.artwork.logo.clone().unwrap();
     assert!(managed.starts_with(temp.path().join("config/artwork")));
     assert_eq!(fs::read(&managed).unwrap(), PNG);
-    assert_eq!(artwork_status(&preview, Logo), ArtworkStatus::PendingCustom);
-    let tooltip = artwork_tooltip(&preview, Logo, &EN);
+    assert_eq!(artwork_status(preview, Logo), ArtworkStatus::PendingCustom);
+    let tooltip = artwork_tooltip(preview, Logo, &EN);
     assert!(tooltip.contains("1×1 PNG") && tooltip.contains("87_logo.png"));
-    assert_eq!(pending_count(&preview), 2);
+    assert_eq!(pending_count(preview), 2);
+    let library = state.library.as_ref().unwrap();
+    assert_eq!(library.pending_apply.pending_count(), 1);
     assert_eq!(
         library.catalog.entries()[0].patch_state,
         PatchState::Pending
     );
-    state.finish_artwork(library, preview);
     state
         .mutate_active_profile(&EN, |patches, detail| {
             patches.set_field(
@@ -631,16 +748,14 @@ fn artwork_previews_and_counts_follow_the_profile_even_after_metadata_edits() {
     let preview = state.selected_detail.as_ref().unwrap();
     assert_eq!(preview.artwork.logo.as_ref(), Some(&managed));
     assert_eq!(pending_count(preview), 3);
-    let library = state.library.unwrap();
-    let (library, reverted) = library
-        .edit_artwork(87, Hero, ArtworkEdit::Revert, state.selected_detail, &EN)
-        .unwrap();
+    assert_eq!(pending_apply(&state).pending_count(), 1);
+    edit_artwork(&mut state, Hero, ArtworkEdit::Revert);
+    let reverted = state.selected_detail.as_ref().unwrap();
     assert_eq!(reverted.artwork.hero.as_ref(), Some(&custom));
     assert_eq!(reverted.artwork.logo.as_ref(), Some(&managed));
-    assert_eq!(pending_count(&reverted), 2);
-    let (_, reverted) = library
-        .edit_artwork(87, Logo, ArtworkEdit::Revert, Some(reverted), &EN)
-        .unwrap();
+    assert_eq!(pending_count(reverted), 2);
+    edit_artwork(&mut state, Logo, ArtworkEdit::Revert);
+    let reverted = state.selected_detail.unwrap();
     assert_eq!(pending_count(&reverted), 1);
     assert!(!managed.exists());
 }
@@ -648,8 +763,8 @@ fn artwork_previews_and_counts_follow_the_profile_even_after_metadata_edits() {
 #[test]
 fn artwork_reuses_loaded_detail_and_updates_only_the_active_summary() {
     let (temp, options) = fixture();
-    let state = editable(options);
-    let library = state.library.unwrap();
+    let mut state = editable(options);
+    let library = state.library.as_ref().unwrap();
     let other = library.profiles.summaries[1].clone();
     let shard = library
         .workspace
@@ -661,15 +776,9 @@ fn artwork_reuses_loaded_detail_and_updates_only_the_active_summary() {
     let image = temp.path().join("hero.png");
     fs::write(&image, PNG).unwrap();
 
-    let (library, detail) = library
-        .edit_artwork(
-            87,
-            ArtworkSlot::Hero,
-            ArtworkEdit::Set(image),
-            state.selected_detail,
-            &EN,
-        )
-        .unwrap();
+    edit_artwork(&mut state, ArtworkSlot::Hero, ArtworkEdit::Set(image));
+    let library = state.library.as_ref().unwrap();
+    let detail = state.selected_detail.as_ref().unwrap();
     let summary = &library.profiles.summaries[0];
     assert_eq!((summary.app_count, summary.enabled_app_count), (1, 1));
     assert_eq!(library.profiles.summaries[1], other);
@@ -683,15 +792,9 @@ fn artwork_reuses_loaded_detail_and_updates_only_the_active_summary() {
     );
     assert!(detail.artwork.hero.is_some());
 
-    let (library, detail) = library
-        .edit_artwork(
-            87,
-            ArtworkSlot::Hero,
-            ArtworkEdit::Revert,
-            Some(detail),
-            &EN,
-        )
-        .unwrap();
+    edit_artwork(&mut state, ArtworkSlot::Hero, ArtworkEdit::Revert);
+    let library = state.library.unwrap();
+    let detail = state.selected_detail.unwrap();
     assert!(detail.patch.is_none());
     assert_eq!(detail.artwork.hero, detail.official_artwork.hero);
     assert_eq!(library.catalog.entries()[0].patch_state, PatchState::None);
@@ -708,9 +811,14 @@ fn artwork_rejects_a_profile_changed_or_switched_during_selection() {
     let library = state.library.unwrap();
     let store = &library.workspace.profiles;
     let edit = || {
-        library
-            .clone()
-            .edit_artwork(87, ArtworkSlot::Hero, ArtworkEdit::Clear, None, &EN)
+        library.profiles.clone().save_artwork(
+            &library.workspace,
+            87,
+            ArtworkSlot::Hero,
+            ArtworkEdit::Clear,
+            None,
+            &EN,
+        )
     };
     store.set_active_profile("preview").unwrap();
     assert_eq!(edit().err().unwrap(), EN.profile_changed);
@@ -730,31 +838,33 @@ fn artwork_reload_respects_new_selections_and_the_modified_only_filter() {
     fs::write(&image, PNG).unwrap();
     let mut state = editable(options);
     state.start_loading(Loading::Artwork);
-    let library = state.library.as_ref().unwrap().clone();
-    state.select_app(142);
-    let (library, preview) = library
-        .edit_artwork(87, ArtworkSlot::Hero, ArtworkEdit::Set(image), None, &EN)
+    let library = state.library.as_ref().unwrap();
+    let (profiles, preview) = library
+        .profiles
+        .clone()
+        .save_artwork(
+            &library.workspace,
+            87,
+            ArtworkSlot::Hero,
+            ArtworkEdit::Set(image),
+            None,
+            &EN,
+        )
         .unwrap();
     assert!(preview.active_account.is_none());
     assert!(preview.artwork.hero.is_some());
     assert!(matches!(
-        library.workspace.plan_apply(&library.profiles.patches),
+        library.workspace.plan_apply(&profiles.patches),
         Err(smf_core::CoreError::SteamAccountNotFound(_))
     ));
-    state.finish_artwork(library, preview);
+    state.select_app(142);
+    state.finish_artwork(profiles, preview);
     assert!(state.loading.is_none());
     assert_eq!(state.selected_appid, Some(142));
     assert!(state.selected_detail.is_none());
     state.toggle_modified_only();
     assert_eq!(ids(&state), [87]);
-    let (library, preview) = state
-        .library
-        .as_ref()
-        .unwrap()
-        .clone()
-        .edit_artwork(87, ArtworkSlot::Hero, ArtworkEdit::Revert, None, &EN)
-        .unwrap();
-    state.finish_artwork(library, preview);
+    edit_artwork(&mut state, ArtworkSlot::Hero, ArtworkEdit::Revert);
     assert!(ids(&state).is_empty());
     assert!(state.selected_appid.is_none() && state.selected_detail.is_none());
 }
@@ -767,7 +877,8 @@ fn invalid_image_preserves_the_active_profile_and_preview() {
     let path = temp.path().join("bad.png");
     fs::write(&path, b"corrupt").unwrap();
     let edit = || {
-        library.clone().edit_artwork(
+        library.profiles.clone().save_artwork(
+            &library.workspace,
             87,
             ArtworkSlot::Hero,
             ArtworkEdit::Set(path.clone()),
@@ -811,13 +922,19 @@ fn artwork_only_and_combined_review_apply_and_restore() {
                 .set_active_profile("preview")
                 .unwrap();
         }
-        let library = loaded(options).library.unwrap();
-        let (library, detail) = library
-            .edit_artwork(87, ArtworkSlot::Hero, ArtworkEdit::Set(image), None, &EN)
-            .unwrap();
+        let mut state = loaded(options.clone());
+        edit_artwork(&mut state, ArtworkSlot::Hero, ArtworkEdit::Set(image));
+        let library = state.library.unwrap();
+        let detail = state.selected_detail.unwrap();
         let ws = &library.workspace;
         let patches = &library.profiles.patches;
         let plan = ws.plan_apply(patches).unwrap();
+        assert_eq!(library.pending_apply.pending_count(), 1);
+        assert_eq!(
+            library.pending_apply.pending_count(),
+            plan.total_changed_apps()
+        );
+        assert_eq!(library.pending_apply, PendingApplyState::from_plan(&plan));
         assert_eq!(plan.artwork_changes, detail.pending_artwork_changes);
         assert_eq!(plan.artwork_account_id.as_deref(), Some("123"));
         assert_eq!(can_compact(&plan), combined);
@@ -842,6 +959,7 @@ fn artwork_only_and_combined_review_apply_and_restore() {
         assert!(!before.exists());
         assert_eq!(fs::read(&after).unwrap(), PNG);
         assert_eq!(fs::read(&shard).unwrap() != original, combined);
+        assert_applied_after_reload(&options);
         let changes = changed_files(&report, &EN);
         assert!(changes.contains("87_hero.png") && changes.contains("87_hero.jpg"));
         assert_eq!(changes.contains("shards"), combined);
@@ -870,6 +988,10 @@ fn artwork_only_and_combined_review_apply_and_restore() {
         assert_eq!(fs::read(before).unwrap(), b"previous");
         assert!(!after.exists());
         assert_eq!(fs::read(&shard).unwrap(), original);
+        assert_eq!(
+            loaded(options).library.unwrap().pending_apply,
+            library.pending_apply
+        );
     }
 }
 
@@ -997,6 +1119,8 @@ fn monolithic_round_trip(magic: u32, label: &str) {
     let ws = &library.workspace;
     let patches = &library.profiles.patches;
     let plan = ws.plan_apply(patches).unwrap();
+    assert_eq!(library.pending_apply.pending_count(), 1);
+    assert_eq!(library.pending_apply, PendingApplyState::from_plan(&plan));
     assert_eq!(apply_summary(&plan, &EN), "1 app in appinfo.vdf");
     assert_eq!(plan.monolithic_apps[0].changes, detail.pending_changes);
     assert_eq!(
@@ -1019,6 +1143,7 @@ fn monolithic_round_trip(magic: u32, label: &str) {
     let applied = ws.load_app_detail(87, patches).unwrap().unwrap();
     assert_eq!(applied.metadata.name.as_deref(), Some("Edited"));
     assert!(applied.pending_changes.is_empty());
+    assert_applied_after_reload(&options);
     let backups = ws.list_backups().unwrap();
     assert_eq!(backups.len(), 1);
     assert_eq!(
@@ -1052,7 +1177,7 @@ fn v40_review_apply_and_restore() {
 #[test]
 fn profile_edits_preview_apply_and_restore_the_exact_original_shard() {
     let (_temp, options) = fixture();
-    let mut state = editable(options);
+    let mut state = editable(options.clone());
     let ws = state.library.as_ref().unwrap().workspace.clone();
     let shard = shard_index_for_app(87);
     let path = ws.store.v42().unwrap().shard_path(shard);
@@ -1070,6 +1195,7 @@ fn profile_edits_preview_apply_and_restore_the_exact_original_shard() {
             Ok(())
         })
         .unwrap();
+    assert_eq!(pending_apply(&state).pending_count(), 1);
     state
         .mutate_active_profile(&EN, |patches, app| {
             let mut entry = smf_core::LaunchEntry {
@@ -1135,18 +1261,19 @@ fn profile_edits_preview_apply_and_restore_the_exact_original_shard() {
     assert_eq!(saved, *state.library.as_ref().unwrap().profiles.patches);
     let plan = ws.plan_apply(&saved).unwrap();
     assert_eq!(plan.total_changed_apps(), 1);
+    assert_eq!(pending_apply(&state), &PendingApplyState::from_plan(&plan));
     assert_eq!(plan.total_changed_shards(), 1);
     assert_eq!(apply_summary(&plan, &EN), "1 app across 1 shard");
     assert_eq!(plan.shards[&shard].apps[0].changes, detail.pending_changes);
     assert_eq!(fs::read(&path).unwrap(), original);
     assert!(ws.list_backups().unwrap().is_empty());
     // Only this synthetic cache is touched, even when the host is running Steam.
-    let options = smf_core::ApplyOptions {
+    let apply_options = smf_core::ApplyOptions {
         force_while_steam_running: true,
         compact_strings: true,
         ..Default::default()
     };
-    let report = apply_reviewed(&EN, &ws, &saved, &plan, &options).unwrap();
+    let report = apply_reviewed(&EN, &ws, &saved, &plan, &apply_options).unwrap();
     assert_eq!(report.applied_apps, [87]);
     assert_eq!(report.touched_shards, [shard]);
     assert_eq!(
@@ -1158,6 +1285,7 @@ fn profile_edits_preview_apply_and_restore_the_exact_original_shard() {
     assert_eq!(applied.metadata, detail.effective_metadata);
     assert!(applied.pending_changes.is_empty());
     assert_eq!(ws.plan_apply(&saved).unwrap().unchanged_apps, [87]);
+    assert_applied_after_reload(&options);
     let backups = ws.list_backups().unwrap();
     assert_eq!(backups.len(), 1);
     assert_eq!(backups[0].affected_apps, [87]);
@@ -1206,6 +1334,7 @@ fn badge_counts_filters_and_preview_follow_each_commit() {
         })
         .unwrap();
     check(&state, 1, 1, PatchState::Enabled);
+    assert_eq!(pending_apply(&state).pending_count(), 1);
     state.toggle_modified_only();
     assert_eq!(ids(&state), [87]);
     state
@@ -1215,6 +1344,7 @@ fn badge_counts_filters_and_preview_follow_each_commit() {
         })
         .unwrap();
     check(&state, 1, 0, PatchState::Disabled);
+    assert_eq!(pending_apply(&state), &PendingApplyState::default());
     assert!(
         state
             .selected_detail
