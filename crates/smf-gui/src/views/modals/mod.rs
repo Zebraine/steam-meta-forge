@@ -1,6 +1,7 @@
 mod apply;
 mod backups;
 mod profiles;
+mod settings;
 
 use gpui_kit::{
     component::{
@@ -23,6 +24,7 @@ enum Panel {
     Apply(apply::Apply),
     Backups(backups::Backups),
     Profiles(profiles::Manager),
+    Settings(Box<settings::Settings>),
 }
 
 pub(super) struct Modal {
@@ -36,6 +38,12 @@ pub(super) struct Modal {
     task: Option<Task<()>>,
     error: Option<String>,
     pub(super) force: bool,
+}
+
+impl Modal {
+    pub(super) fn is_settings(&self) -> bool {
+        matches!(self.panel, Panel::Settings(_))
+    }
 }
 
 impl LibraryBrowser {
@@ -71,10 +79,13 @@ impl LibraryBrowser {
         if self.modal.as_ref().is_some_and(|m| m.writing) {
             return;
         }
-        if let Some(modal) = self.modal.take()
-            && let Some(previous) = modal.previous
-        {
-            window.focus(&previous, cx);
+        if let Some(modal) = self.modal.take() {
+            if modal.is_settings() {
+                self.restore_interface(window, cx);
+            }
+            if let Some(previous) = modal.previous {
+                window.focus(&previous, cx);
+            }
         }
         cx.notify();
     }
@@ -117,7 +128,7 @@ impl LibraryBrowser {
     fn steam_warning(
         &self,
         modal: &Modal,
-        action: &'static str,
+        force_label: &'static str,
         cx: &Context<Self>,
     ) -> Option<Div> {
         let p = self.palette;
@@ -125,18 +136,31 @@ impl LibraryBrowser {
         if pids.is_empty() {
             return None;
         }
-        Some(v_flex().gap(px(8.)).p(px(12.)).bg(p.warning.opacity(0.12)).rounded(px(5.))
-            .child(h_flex().gap(px(8.)).text_color(p.warning)
-                .child(icon(IconName::CircleAlert, p.warning, 18.))
-                .child(format!("Steam is running ({} processes). Exit Steam first to avoid losing changes.", pids.len())))
-            .child(Checkbox::new("force").checked(modal.force)
-                .label(format!("Force {action} while Steam is running"))
-                .on_click(cx.listener(|view, checked: &bool, _, cx| {
-                    if let Some(modal) = &mut view.modal {
-                        modal.force = *checked;
-                        cx.notify();
-                    }
-                }))))
+        Some(
+            v_flex()
+                .gap(px(8.))
+                .p(px(12.))
+                .bg(p.warning.opacity(0.12))
+                .rounded(px(5.))
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .text_color(p.warning)
+                        .child(icon(IconName::CircleAlert, p.warning, 18.))
+                        .child(self.strings.warning_running(pids.len())),
+                )
+                .child(
+                    Checkbox::new("force")
+                        .checked(modal.force)
+                        .label(force_label)
+                        .on_click(cx.listener(|view, checked: &bool, _, cx| {
+                            if let Some(modal) = &mut view.modal {
+                                modal.force = *checked;
+                                cx.notify();
+                            }
+                        })),
+                ),
+        )
     }
 
     fn modal_scroll(&self, modal: &Modal, body: Div) -> Div {
@@ -158,10 +182,12 @@ impl LibraryBrowser {
     pub(super) fn overlay(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let modal = self.modal.as_ref()?;
         let p = self.palette;
+        let s = self.strings;
         let title = match modal.panel {
-            Panel::Apply(_) => "Apply Changes",
-            Panel::Backups(_) => "Backups & Restore",
-            Panel::Profiles(_) => "Manage Profiles",
+            Panel::Settings(_) => s.settings,
+            Panel::Apply(_) => s.apply_changes,
+            Panel::Backups(_) => s.backups_restore,
+            Panel::Profiles(_) => s.manage_profiles,
         };
         let header = h_flex()
             .flex_shrink_0()
@@ -181,7 +207,7 @@ impl LibraryBrowser {
                     .ghost()
                     .small()
                     .icon(IconName::Close)
-                    .tooltip("Close (Escape)")
+                    .tooltip(s.close)
                     .disabled(modal.writing)
                     .on_click(cx.listener(|view, _, window, cx| view.close_modal(window, cx))),
             );
@@ -197,6 +223,7 @@ impl LibraryBrowser {
                 Panel::Apply(panel) => self.apply_panel(modal, panel, cx),
                 Panel::Backups(panel) => self.backup_panel(modal, panel, cx),
                 Panel::Profiles(panel) => self.profile_panel(modal, panel, cx),
+                Panel::Settings(panel) => self.settings_panel(modal, panel, cx),
             }
         };
         let card = v_flex()

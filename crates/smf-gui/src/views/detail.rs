@@ -13,7 +13,7 @@ use smf_core::AppDetail;
 use super::{LibraryBrowser, dot, icon};
 use crate::{
     format::{appinfo_filename, install_status},
-    state::DetailTab,
+    state::{DetailTab, Loading},
 };
 
 enum Notice {
@@ -27,8 +27,12 @@ impl LibraryBrowser {
         let p = self.palette;
         let state = &self.state;
         let pane = v_flex().flex_1().min_w_0().bg(p.content).overflow_hidden();
-        if let Some(message) = &state.status_message {
-            return pane.child(self.notice(message, "Reading local data", Notice::Loading));
+        if let Some(loading) = state.loading {
+            let message = match loading {
+                Loading::Scan => self.strings.scanning,
+                Loading::SwitchProfile => self.strings.switching,
+            };
+            return pane.child(self.notice(message, self.strings.reading, Notice::Loading));
         }
 
         let pane = if state.library.is_some()
@@ -41,7 +45,11 @@ impl LibraryBrowser {
                     .px(px(16.))
                     .py(px(7.))
                     .child(icon(IconName::CircleAlert, p.error, 16.))
-                    .child(format!("Showing the previous library. {error}")),
+                    .child(format!(
+                        "{} {}",
+                        self.strings.previous_library,
+                        self.strings.error(error)
+                    )),
             )
         } else {
             pane
@@ -49,38 +57,41 @@ impl LibraryBrowser {
 
         let Some(detail) = &state.selected_detail else {
             let message = if let Some(error) = &state.detail_error {
-                self.notice("Could not open this app", error, Notice::Error)
+                self.notice(self.strings.cannot_open, error, Notice::Error)
             } else if let Some(id) = state.selected_appid {
-                self.notice("Loading app…", &format!("AppID {id}"), Notice::Loading)
+                self.notice(
+                    self.strings.loading_app,
+                    &format!("{} {id}", self.strings.app_id),
+                    Notice::Loading,
+                )
             } else if state.library.is_none() {
                 let cause = state
                     .error_message
-                    .as_deref()
-                    .unwrap_or("No Steam installation detected");
-                let guidance = format!(
-                    "{cause}\nTry Reload or use --appinfo <PATH> to open a Steam cache (v40–v42)."
-                );
-                self.notice("Steam library unavailable", &guidance, Notice::Error)
+                    .as_ref()
+                    .map(|error| self.strings.error(error))
+                    .unwrap_or_else(|| self.strings.no_steam.into());
+                let guidance = format!("{cause}\n{}", self.strings.no_library_hint);
+                self.notice(self.strings.no_library, &guidance, Notice::Error)
             } else if state
                 .library
                 .as_ref()
                 .is_some_and(|l| l.catalog.entries().is_empty())
             {
                 self.notice(
-                    "This library is empty",
-                    "Reload after Steam has populated the appinfo cache.",
+                    self.strings.empty_library,
+                    self.strings.empty_hint,
                     Notice::Empty,
                 )
             } else if state.filtered_entries().len() == 0 {
                 self.notice(
-                    "No apps match",
-                    "Try another search or clear a filter.",
+                    self.strings.no_match,
+                    self.strings.filter_hint,
                     Notice::Empty,
                 )
             } else {
                 self.notice(
-                    "Choose an app",
-                    "Select a title from the library to see its metadata.",
+                    self.strings.choose_app,
+                    self.strings.choose_hint,
                     Notice::Empty,
                 )
             };
@@ -151,7 +162,7 @@ impl LibraryBrowser {
             .effective_metadata
             .name
             .clone()
-            .unwrap_or_else(|| format!("App {}", detail.appid));
+            .unwrap_or_else(|| format!("{} {}", self.strings.app, detail.appid));
         let heading = move || {
             div()
                 .font_weight(FontWeight::BOLD)
@@ -214,9 +225,9 @@ impl LibraryBrowser {
     fn status(&self, detail: &AppDetail) -> Div {
         let p = self.palette;
         let (patch, color) = match &detail.patch {
-            Some(patch) if patch.enabled => ("Enabled", p.enabled),
-            Some(_) => ("Disabled", p.warning),
-            None => ("None", p.secondary),
+            Some(patch) if patch.enabled => (self.strings.enabled, p.enabled),
+            Some(_) => (self.strings.disabled, p.warning),
+            None => (self.strings.none, p.secondary),
         };
         let install = if detail.installed {
             p.installed
@@ -227,7 +238,7 @@ impl LibraryBrowser {
             .effective_metadata
             .app_type
             .as_deref()
-            .unwrap_or("Unknown");
+            .unwrap_or(self.strings.unknown);
         h_flex()
             .h(px(43.))
             .flex_shrink_0()
@@ -240,7 +251,7 @@ impl LibraryBrowser {
             .child(
                 div()
                     .text_color(p.text)
-                    .child(format!("AppID {}", detail.appid)),
+                    .child(format!("{} {}", self.strings.app_id, detail.appid)),
             )
             .child(
                 div()
@@ -257,14 +268,14 @@ impl LibraryBrowser {
                 h_flex()
                     .gap(px(6.))
                     .child(dot(install))
-                    .child(install_status(detail)),
+                    .child(install_status(detail, self.strings)),
             )
             .child(
                 h_flex()
                     .gap(px(6.))
                     .text_color(color)
                     .child(dot(color))
-                    .child(format!("Patch: {patch}")),
+                    .child(format!("{} · {patch}", self.strings.patch)),
             )
             .child(div().flex_1())
             .child(
@@ -287,17 +298,22 @@ impl LibraryBrowser {
             .bg(p.card)
             .children(DetailTab::ALL.into_iter().enumerate().map(|(index, tab)| {
                 let label = match tab {
-                    DetailTab::Overview => "Overview".into(),
-                    DetailTab::Metadata => "Metadata".into(),
+                    DetailTab::Overview => self.strings.overview.into(),
+                    DetailTab::Metadata => self.strings.metadata.into(),
                     DetailTab::LaunchMenu => format!(
-                        "Launch Menu ({})",
+                        "{} ({})",
+                        self.strings.launch_menu,
                         crate::editor::editable_metadata(detail)
                             .launch_entries
                             .len()
                     ),
-                    DetailTab::RawVdf => "Raw VDF".into(),
+                    DetailTab::RawVdf => self.strings.raw_vdf.into(),
                     DetailTab::PendingDiff => {
-                        format!("Pending Diff ({})", detail.pending_changes.len())
+                        format!(
+                            "{} ({})",
+                            self.strings.pending_diff,
+                            detail.pending_changes.len()
+                        )
                     }
                 };
                 let selected = self.state.active_tab == tab;
@@ -315,10 +331,7 @@ impl LibraryBrowser {
                     .hover(move |s| s.text_color(p.text))
                     .child(label)
                     .on_click(cx.listener(move |view, _, _, cx| {
-                        view.editors.feedback = None;
-                        view.state.select_tab(tab);
-                        view.prepare_tab();
-                        cx.notify();
+                        view.show_tab(tab, cx);
                     }))
             }))
     }

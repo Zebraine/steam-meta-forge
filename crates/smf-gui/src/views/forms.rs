@@ -10,6 +10,7 @@ use gpui_kit::{
 use smf_core::{AppDetail, LaunchEntry, PatchSet};
 
 use super::LibraryBrowser;
+use crate::i18n::Strings;
 use crate::{
     editor::{MetadataDraft, MetadataField, RawValueType, launch_values},
     state::DetailTab,
@@ -73,14 +74,11 @@ impl TextField {
 
     fn metadata(
         field: MetadataField<'_>,
+        s: &Strings,
         window: &mut Window,
         cx: &mut Context<LibraryBrowser>,
     ) -> Self {
-        let hint = if field.date {
-            "Unix seconds (Int32)"
-        } else {
-            field.label
-        };
+        let hint = if field.date { s.unix_hint } else { field.label };
         Self::new(field.value.clone(), hint, window, cx)
     }
 
@@ -114,20 +112,25 @@ pub(super) struct MetadataForm {
 }
 
 impl MetadataForm {
-    fn new(detail: &AppDetail, window: &mut Window, cx: &mut Context<LibraryBrowser>) -> Self {
+    fn new(
+        detail: &AppDetail,
+        s: &Strings,
+        window: &mut Window,
+        cx: &mut Context<LibraryBrowser>,
+    ) -> Self {
         let mut initial = MetadataDraft::from_detail(detail);
         let fields = initial
-            .fields()
-            .map(|field| TextField::metadata(field, window, cx));
+            .fields(s)
+            .map(|field| TextField::metadata(field, s, window, cx));
         Self {
             fields,
-            note: TextField::new(initial.note, "Optional note for this profile", window, cx),
+            note: TextField::new(initial.note, s.note_hint, window, cx),
         }
     }
 
-    pub fn draft(&self, cx: &App) -> MetadataDraft {
+    pub fn draft(&self, s: &Strings, cx: &App) -> MetadataDraft {
         let mut draft = MetadataDraft::default();
-        for (field, input) in draft.fields().into_iter().zip(&self.fields) {
+        for (field, input) in draft.fields(s).into_iter().zip(&self.fields) {
             *field.value = input.value(cx);
         }
         draft.note = self.note.value(cx);
@@ -140,13 +143,14 @@ impl MetadataForm {
         &mut self,
         app: &AppDetail,
         revert: Option<usize>,
+        s: &Strings,
         window: &mut Window,
         cx: &mut Context<LibraryBrowser>,
     ) {
         let mut saved = MetadataDraft::from_detail(app);
-        for (index, field) in saved.fields().into_iter().enumerate() {
+        for (index, field) in saved.fields(s).into_iter().enumerate() {
             if revert == Some(index) || self.fields[index].original != *field.value {
-                self.fields[index] = TextField::metadata(field, window, cx);
+                self.fields[index] = TextField::metadata(field, s, window, cx);
             }
         }
     }
@@ -187,13 +191,14 @@ impl RawForm {
         kind: RawValueType,
         value: String,
         selected: Option<usize>,
+        s: &Strings,
         window: &mut Window,
         cx: &mut Context<LibraryBrowser>,
     ) -> Self {
         Self {
             path: TextField::new(path, "appinfo/common/name", window, cx),
             kind,
-            value: TextField::new(value, "Value", window, cx),
+            value: TextField::new(value, s.value, window, cx),
             selected,
         }
     }
@@ -204,7 +209,36 @@ pub(super) struct Editors {
     pub metadata: Option<MetadataForm>,
     pub launch: Option<LaunchForm>,
     pub raw: Option<RawForm>,
-    pub feedback: Option<Result<String, String>>,
+    pub feedback: Option<Result<bool, String>>,
+}
+
+impl Editors {
+    // Relabel inputs in place so a live preview never discards an unsaved draft.
+    pub(super) fn localize(
+        &self,
+        s: &Strings,
+        window: &mut Window,
+        cx: &mut Context<LibraryBrowser>,
+    ) {
+        let mut hint = |field: &TextField, text: &'static str| {
+            field
+                .input
+                .update(cx, |input, cx| input.set_placeholder(text, window, cx));
+        };
+        if let Some(form) = &self.metadata {
+            for (field, input) in MetadataDraft::default()
+                .fields(s)
+                .into_iter()
+                .zip(&form.fields)
+            {
+                hint(input, if field.date { s.unix_hint } else { field.label });
+            }
+            hint(&form.note, s.note_hint);
+        }
+        if let Some(form) = &self.raw {
+            hint(&form.value, s.value);
+        }
+    }
 }
 
 impl LibraryBrowser {
@@ -214,7 +248,7 @@ impl LibraryBrowser {
         };
         match self.state.active_tab {
             DetailTab::Metadata if self.editors.metadata.is_none() => {
-                self.editors.metadata = Some(MetadataForm::new(detail, window, cx));
+                self.editors.metadata = Some(MetadataForm::new(detail, self.strings, window, cx));
             }
             DetailTab::RawVdf if self.editors.raw.is_none() => {
                 self.editors.raw = Some(RawForm::new(
@@ -222,6 +256,7 @@ impl LibraryBrowser {
                     RawValueType::String,
                     String::new(),
                     None,
+                    self.strings,
                     window,
                     cx,
                 ));
@@ -234,14 +269,15 @@ impl LibraryBrowser {
         let p = self.palette;
         self.editors.feedback.as_ref().map(|result| {
             let (color, message) = match result {
-                Ok(message) => (p.enabled, message),
-                Err(error) => (p.warning, error),
+                Ok(true) => (p.enabled, self.strings.saved_profile),
+                Ok(false) => (p.enabled, self.strings.unchanged_profile),
+                Err(error) => (p.warning, error.as_str()),
             };
             div()
                 .flex_shrink_0()
                 .text_color(color)
                 .text_size(px(13.))
-                .child(message.clone())
+                .child(message.to_owned())
         })
     }
 
@@ -251,7 +287,7 @@ impl LibraryBrowser {
         edit: impl FnOnce(&mut PatchSet, &AppDetail) -> Result<(), String>,
     ) -> bool {
         let previous = self.state.selected_appid;
-        let result = self.state.mutate_active_profile(edit);
+        let result = self.state.mutate_active_profile(self.strings, edit);
         let success = result.is_ok();
         cx.notify();
         if previous != self.state.selected_appid {
@@ -273,14 +309,7 @@ impl LibraryBrowser {
                 self.editors.raw = None;
             }
         }
-        self.editors.feedback = Some(result.map(|saved| {
-            if saved {
-                "Saved to profile."
-            } else {
-                "No profile changes."
-            }
-            .to_owned()
-        }));
+        self.editors.feedback = Some(result);
         success
     }
 }

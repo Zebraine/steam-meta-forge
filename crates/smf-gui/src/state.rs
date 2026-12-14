@@ -1,3 +1,4 @@
+use crate::i18n::Strings;
 use std::sync::Arc;
 
 use smf_core::{
@@ -38,6 +39,12 @@ pub struct LibrarySnapshot {
     pub catalog: AppCatalog,
 }
 
+#[derive(Clone, Copy)]
+pub enum Loading {
+    Scan,
+    SwitchProfile,
+}
+
 pub struct GuiState {
     pub library: Option<LibrarySnapshot>,
     pub discovered_installations: Vec<SteamInstallation>,
@@ -49,9 +56,8 @@ pub struct GuiState {
     pub selected_detail: Option<AppDetail>,
     pub active_tab: DetailTab,
     pub steam_pids: Vec<u32>,
-    pub loading: bool,
-    pub status_message: Option<String>,
-    pub error_message: Option<String>,
+    pub loading: Option<Loading>,
+    pub error_message: Option<smf_core::CoreError>,
     pub detail_error: Option<String>,
 }
 
@@ -70,8 +76,7 @@ impl Default for GuiState {
             selected_detail: None,
             active_tab: DetailTab::default(),
             steam_pids: Vec::new(),
-            loading: false,
-            status_message: None,
+            loading: None,
             error_message: None,
             detail_error: None,
         }
@@ -83,13 +88,14 @@ impl GuiState {
     /// failed atomic save must leave both the visible snapshot and draft intact.
     pub fn mutate_active_profile(
         &mut self,
+        s: &Strings,
         edit: impl FnOnce(&mut PatchSet, &AppDetail) -> Result<(), String>,
     ) -> Result<bool, String> {
-        if self.loading {
-            return Err("Wait for the library to finish loading.".into());
+        if self.loading.is_some() {
+            return Err(s.loading_wait.into());
         }
-        let library = self.library.as_mut().ok_or("No active library.")?;
-        let detail = self.selected_detail.as_mut().ok_or("No app selected.")?;
+        let library = self.library.as_mut().ok_or(s.no_library)?;
+        let detail = self.selected_detail.as_mut().ok_or(s.choose_app)?;
         let profiles = &mut library.profiles;
         let mut updated = (*profiles.patches).clone();
         edit(&mut updated, detail)?;
@@ -100,19 +106,19 @@ impl GuiState {
         let patch = updated.apps.get(&detail.appid);
         let mut effective = detail.raw_vdf.clone();
         if let Some(patch) = patch {
-            apply_app_patch(&mut effective, patch).map_err(|e| e.to_string())?;
+            apply_app_patch(&mut effective, patch).map_err(|e| s.error(&e))?;
         }
         let workspace = &library.workspace;
         let store = &workspace.profiles;
         let id = &profiles.active_profile_id;
-        if store.active_profile_id().map_err(|e| e.to_string())? != *id
-            || store.load_profile(id).map_err(|e| e.to_string())? != *profiles.patches
+        if store.active_profile_id().map_err(|e| s.error(&e))? != *id
+            || store.load_profile(id).map_err(|e| s.error(&e))? != *profiles.patches
         {
-            return Err("Profile changed on disk. Reload before saving.".into());
+            return Err(s.profile_changed.into());
         }
         store
             .save_profile(id, &updated)
-            .map_err(|e| format!("Could not save profile {id}. {e}"))?;
+            .map_err(|e| format!("{} {id}. {}", s.profile_save_error, s.error(&e)))?;
 
         detail.patch = patch.cloned();
         detail.pending_changes = diff_vdf(&detail.raw_vdf, &effective);
@@ -138,16 +144,14 @@ impl GuiState {
         Ok(true)
     }
 
-    pub fn start_loading(&mut self, message: &str) {
-        self.loading = true;
-        self.status_message = Some(message.into());
+    pub fn start_loading(&mut self, loading: Loading) {
+        self.loading = Some(loading);
         self.error_message = None;
     }
 
-    pub fn load_failed(&mut self, message: String) {
+    pub fn load_failed(&mut self, message: smf_core::CoreError) {
         // A failed reload or profile switch leaves the last usable snapshot intact.
-        self.loading = false;
-        self.status_message = None;
+        self.loading = None;
         self.error_message = Some(message);
     }
 
@@ -177,8 +181,7 @@ impl GuiState {
     }
 
     fn finish_loading(&mut self) {
-        self.loading = false;
-        self.status_message = None;
+        self.loading = None;
         self.error_message = None;
         self.selected_detail = None;
         self.detail_error = None;

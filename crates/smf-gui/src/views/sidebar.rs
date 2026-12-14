@@ -10,7 +10,7 @@ use gpui_kit::{
 use smf_core::{AppCatalogEntry, PatchState};
 
 use super::{LibraryBrowser, dot, icon};
-use crate::{format::SORTS, state::GuiState};
+use crate::{format::sorts, state::GuiState};
 
 impl LibraryBrowser {
     pub(super) fn sidebar(&self, cx: &Context<Self>) -> Div {
@@ -24,7 +24,7 @@ impl LibraryBrowser {
             .map_or(0, |l| l.catalog.entries().len());
         let search = Input::new(&self.search)
             .cleanable(true)
-            .aria_label("Search library")
+            .aria_label(self.strings.search)
             .prefix(icon(IconName::Search, p.secondary, 16.))
             .h(px(33.))
             .bg(p.input);
@@ -50,7 +50,7 @@ impl LibraryBrowser {
                 .child(icon(name, if selected { p.blue } else { p.secondary }, 14.))
                 .child(label)
         };
-        let mut types = vec![("All".to_owned(), None, filter.app_type.is_none())];
+        let mut types = vec![(self.strings.all.to_owned(), None, filter.app_type.is_none())];
         types.extend(state.distinct_app_types().iter().map(|t| {
             (
                 t.clone(),
@@ -62,8 +62,14 @@ impl LibraryBrowser {
             .small()
             .w(px(137.))
             .icon(IconName::Frame)
-            .label(filter.app_type.clone().unwrap_or_else(|| "All".into()));
-        let sorts = SORTS.map(|(sort, label)| (label.to_owned(), sort, sort == filter.sort_by));
+            .label(
+                filter
+                    .app_type
+                    .clone()
+                    .unwrap_or_else(|| self.strings.all.into()),
+            );
+        let sorts = sorts(self.strings)
+            .map(|(sort, label)| (label.to_owned(), sort, sort == filter.sort_by));
         let sort_label = sorts
             .iter()
             .find(|(_, _, selected)| *selected)
@@ -93,13 +99,13 @@ impl LibraryBrowser {
                         h_flex()
                             .gap(px(8.))
                             .child(toggle(
-                                "Installed",
+                                self.strings.installed,
                                 IconName::HardDrive,
                                 filter.installed_only,
                                 GuiState::toggle_installed_only,
                             ))
                             .child(toggle(
-                                "Modified",
+                                self.strings.modified,
                                 IconName::Replace,
                                 filter.modified_only,
                                 GuiState::toggle_modified_only,
@@ -132,8 +138,12 @@ impl LibraryBrowser {
                     .px(px(15.))
                     .text_color(p.secondary)
                     .text_size(px(12.))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("LIBRARY"))
-                    .child(format!("{count} / {total} apps")),
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(self.strings.library),
+                    )
+                    .child(format!("{count} / {total} {}", self.strings.apps)),
             )
             .child(
                 div()
@@ -143,7 +153,7 @@ impl LibraryBrowser {
                     .overflow_hidden()
                     .child(
                         uniform_list(
-                            "apps",
+                            self.strings.apps,
                             count,
                             cx.processor(|this, range: Range<usize>, _, cx| {
                                 this.state
@@ -168,7 +178,7 @@ impl LibraryBrowser {
         let name = entry
             .display_name()
             .filter(|s| !s.is_empty())
-            .map_or_else(|| format!("App {id}"), str::to_owned);
+            .map_or_else(|| format!("{} {id}", self.strings.app), str::to_owned);
         let initial = name
             .chars()
             .next()
@@ -212,7 +222,11 @@ impl LibraryBrowser {
             .pr(px(17.))
             .cursor_pointer()
             .text_size(px(14.))
-            .text_color(if entry.installed { p.text } else { p.secondary })
+            .text_color(if selected || entry.installed {
+                p.text
+            } else {
+                p.secondary
+            })
             .when_else(
                 selected,
                 |row| row.bg(p.selected),

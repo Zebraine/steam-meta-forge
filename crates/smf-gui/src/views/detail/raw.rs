@@ -32,19 +32,21 @@ impl LibraryBrowser {
             .unwrap_or_else(|| (RawValueType::String, line.value.clone()));
         self.editors.feedback = if !line.addressable {
             path.clear();
-            Some(Err(
-                "This duplicate or slash-containing key cannot be addressed by a patch path."
-                    .into(),
-            ))
+            Some(Err(self.strings.invalid_raw_key.into()))
         } else if line.input.is_none() {
-            Some(Err(format!(
-                "{} is shown as text. Enter a new value to replace it.",
-                line.kind
-            )))
+            Some(Err(self.strings.raw_hint_for(line.kind)))
         } else {
             None
         };
-        self.editors.raw = Some(RawForm::new(path, kind, value, Some(index), window, cx));
+        self.editors.raw = Some(RawForm::new(
+            path,
+            kind,
+            value,
+            Some(index),
+            self.strings,
+            window,
+            cx,
+        ));
         cx.notify();
     }
 
@@ -55,8 +57,10 @@ impl LibraryBrowser {
         let path = form.path.value(cx);
         let value = form.value.value(cx);
         let kind = form.kind;
+        let s = self.strings;
         if self.persist(cx, |patches, detail| {
             edit_raw_field(
+                s,
                 patches,
                 detail.appid,
                 &path,
@@ -65,7 +69,7 @@ impl LibraryBrowser {
         }) {
             if let Some(app) = &self.state.selected_detail {
                 if let Some(form) = &mut self.editors.metadata {
-                    form.refresh(app, None, window, cx);
+                    form.refresh(app, None, self.strings, window, cx);
                 }
                 if let Some(form) = &self.editors.launch
                     && let Some(i) = form.index
@@ -112,7 +116,7 @@ impl LibraryBrowser {
                 h_flex()
                     .gap(px(10.))
                     .items_end()
-                    .child(form.path.labeled("Path", p))
+                    .child(form.path.labeled(self.strings.path, p))
                     .child(
                         v_flex()
                             .gap(px(4.))
@@ -120,24 +124,24 @@ impl LibraryBrowser {
                                 div()
                                     .text_size(px(12.))
                                     .text_color(p.secondary)
-                                    .child("Type"),
+                                    .child(self.strings.kind),
                             )
                             .child(kind),
                     )
-                    .child(form.value.labeled("Value", p)),
+                    .child(form.value.labeled(self.strings.value, p)),
             )
             .child(
                 h_flex()
                     .gap(px(8.))
                     .child(
-                        button("raw-set", "Set Field")
+                        button("raw-set", self.strings.set_field)
                             .primary()
                             .disabled(readonly)
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.commit_raw(false, window, cx)
                             })),
                     )
-                    .child(button("raw-remove", "Remove Field").on_click(
+                    .child(button("raw-remove", self.strings.remove_field).on_click(
                         cx.listener(|view, _, window, cx| view.commit_raw(true, window, cx)),
                     ))
                     .when_some(self.feedback(), |row, message| {

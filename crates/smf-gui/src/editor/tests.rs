@@ -1,4 +1,5 @@
 use super::*;
+use crate::i18n::EN;
 use smf_core::{AppArtwork, VdfMap, diff_vdf};
 
 const NAME: [&str; 3] = ["appinfo", "common", "name"];
@@ -44,14 +45,14 @@ fn dates_are_validated_before_any_mutation() {
     draft.name = "Changed".into();
     draft.steam_release_date = "2147483648".into();
     assert!(
-        apply_metadata_draft(&mut patches, &app, &draft)
+        apply_metadata_draft(&EN, &mut patches, &app, &draft)
             .unwrap_err()
             .contains("Steam Release")
     );
     draft.steam_release_date = "-1".into();
     draft.original_release_date = "3.5".into();
     assert!(
-        apply_metadata_draft(&mut patches, &app, &draft)
+        apply_metadata_draft(&EN, &mut patches, &app, &draft)
             .unwrap_err()
             .contains("Original Release")
     );
@@ -63,7 +64,7 @@ fn all_metadata_paths_and_note_round_trip_then_prune() {
     let mut patches = PatchSet::default();
     let app = detail(&patches);
     let original = MetadataDraft::from_detail(&app);
-    assert!(!apply_metadata_draft(&mut patches, &app, &original).unwrap());
+    assert!(!apply_metadata_draft(&EN, &mut patches, &app, &original).unwrap());
     let draft = MetadataDraft {
         name: "Test".into(),
         sort_as: "test".into(),
@@ -78,7 +79,7 @@ fn all_metadata_paths_and_note_round_trip_then_prune() {
         original_release_date: i32::MAX.to_string(),
         note: "memo".into(),
     };
-    assert!(apply_metadata_draft(&mut patches, &app, &draft).unwrap());
+    assert!(apply_metadata_draft(&EN, &mut patches, &app, &draft).unwrap());
     assert_eq!(patches.apps[&42].ops.len(), 11);
     let edited = detail(&patches);
     assert_eq!(MetadataDraft::from_detail(&edited), draft);
@@ -94,8 +95,8 @@ fn all_metadata_paths_and_note_round_trip_then_prune() {
             .get_path(&["appinfo", "common", "steam_release_date"]),
         Some(&VdfValue::Int32(i32::MIN))
     );
-    assert!(!apply_metadata_draft(&mut patches, &edited, &draft).unwrap());
-    assert!(apply_metadata_draft(&mut patches, &edited, &original).unwrap());
+    assert!(!apply_metadata_draft(&EN, &mut patches, &edited, &draft).unwrap());
+    assert!(apply_metadata_draft(&EN, &mut patches, &edited, &original).unwrap());
     assert!(patches.apps.is_empty());
 }
 
@@ -107,7 +108,7 @@ fn clearing_date_reverting_field_and_reset_preserve_other_edits() {
     draft.steam_release_date.clear();
     draft.note = "memo".into();
     draft.name = "Test".into();
-    apply_metadata_draft(&mut patches, &app, &draft).unwrap();
+    apply_metadata_draft(&EN, &mut patches, &app, &draft).unwrap();
     revert_metadata_field(&mut patches, 42, &NAME);
     assert!(matches!(
         patches.apps[&42].ops.as_slice(),
@@ -138,11 +139,11 @@ fn note_only_and_disabled_empty_patches_are_retained() {
     let app = detail(&patches);
     let mut draft = MetadataDraft::from_detail(&app);
     draft.note = "note".into();
-    apply_metadata_draft(&mut patches, &app, &draft).unwrap();
+    apply_metadata_draft(&EN, &mut patches, &app, &draft).unwrap();
     assert!(patches.apps[&42].ops.is_empty());
     toggle_app_patch_enabled(&mut patches, 42);
     draft.note.clear();
-    apply_metadata_draft(&mut patches, &app, &draft).unwrap();
+    apply_metadata_draft(&EN, &mut patches, &app, &draft).unwrap();
     assert!(!patches.apps[&42].enabled);
     toggle_app_patch_enabled(&mut patches, 42);
     assert!(patches.apps.is_empty());
@@ -183,12 +184,12 @@ fn launch_edits_preserve_unknown_fields_and_validate_before_replacing() {
             },
         ),
     ] {
-        assert!(upsert_launch_entry(&mut entries, index, invalid).is_err());
+        assert!(upsert_launch_entry(&EN, &mut entries, index, invalid).is_err());
     }
     assert_eq!(entries, [first.clone(), entry("2")]);
-    upsert_launch_entry(&mut entries, Some(0), entry("renamed")).unwrap();
+    upsert_launch_entry(&EN, &mut entries, Some(0), entry("renamed")).unwrap();
     assert_eq!(entries[0].extra_fields, first.extra_fields);
-    upsert_launch_entry(&mut entries, None, entry("1")).unwrap();
+    upsert_launch_entry(&EN, &mut entries, None, entry("1")).unwrap();
     assert_eq!(move_launch_entry(&mut entries, 0, -1), None);
     assert_eq!(move_launch_entry(&mut entries, 2, 1), None);
     assert_eq!(move_launch_entry(&mut entries, 2, -1), Some(1));
@@ -219,12 +220,12 @@ fn launch_revert_prunes_only_the_replacement() {
 
 #[test]
 fn raw_paths_enforce_vdf_limits() {
-    assert_eq!(parse_vdf_path("appinfo/common/name").unwrap(), NAME);
+    assert_eq!(parse_vdf_path(&EN, "appinfo/common/name").unwrap(), NAME);
     for path in ["", "a//b", "a/ /b", "/a", "a/", "a/\0b"] {
-        assert!(parse_vdf_path(path).is_err());
+        assert!(parse_vdf_path(&EN, path).is_err());
     }
-    assert!(parse_vdf_path(&vec!["x"; MAX_DEPTH + 1].join("/")).is_ok());
-    assert!(parse_vdf_path(&vec!["x"; MAX_DEPTH + 2].join("/")).is_err());
+    assert!(parse_vdf_path(&EN, &vec!["x"; MAX_DEPTH + 1].join("/")).is_ok());
+    assert!(parse_vdf_path(&EN, &vec!["x"; MAX_DEPTH + 2].join("/")).is_err());
 }
 
 #[test]
@@ -237,7 +238,7 @@ fn raw_types_round_trip_and_reject_overflow_nonfinite_and_trailing_input() {
         (Uint64, "18446744073709551615", PatchValue::Uint64(u64::MAX)),
         (Pointer, "4294967295", PatchValue::Pointer(u32::MAX)),
     ] {
-        assert_eq!(parse_patch_value(kind, raw).unwrap(), value);
+        assert_eq!(parse_patch_value(&EN, kind, raw).unwrap(), value);
         assert_eq!(
             RawValueType::for_leaf(&value.to_vdf_value()),
             Some((kind, raw.into()))
@@ -254,7 +255,7 @@ fn raw_types_round_trip_and_reject_overflow_nonfinite_and_trailing_input() {
         (Pointer, "4294967296"),
         (String, "bad\0value"),
     ] {
-        assert!(parse_patch_value(kind, invalid).is_err());
+        assert!(parse_patch_value(&EN, kind, invalid).is_err());
     }
 }
 
@@ -262,17 +263,24 @@ fn raw_types_round_trip_and_reject_overflow_nonfinite_and_trailing_input() {
 fn raw_set_and_remove_share_one_slot() {
     let mut patches = PatchSet::default();
     let path = "appinfo/common/name";
-    edit_raw_field(&mut patches, 42, path, Some((RawValueType::String, "A"))).unwrap();
+    edit_raw_field(
+        &EN,
+        &mut patches,
+        42,
+        path,
+        Some((RawValueType::String, "A")),
+    )
+    .unwrap();
     assert_eq!(
         detail(&patches).effective_metadata.name.as_deref(),
         Some("A")
     );
-    edit_raw_field(&mut patches, 42, path, None).unwrap();
+    edit_raw_field(&EN, &mut patches, 42, path, None).unwrap();
     assert_eq!(patches.apps[&42].ops.len(), 1);
     let app = detail(&patches);
     assert_eq!(app.effective_metadata.name, None);
     let mut draft = MetadataDraft::from_detail(&app);
     draft.publisher = "New".into();
-    apply_metadata_draft(&mut patches, &app, &draft).unwrap();
+    apply_metadata_draft(&EN, &mut patches, &app, &draft).unwrap();
     assert_eq!(detail(&patches).effective_metadata.name, None);
 }

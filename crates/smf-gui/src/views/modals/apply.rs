@@ -25,16 +25,17 @@ impl LibraryBrowser {
         let Some(library) = &self.state.library else {
             return;
         };
-        if self.state.loading || self.modal.is_some() {
+        if self.state.loading.is_some() || self.modal.is_some() {
             return;
         }
         let workspace = library.workspace.clone();
         let patches = library.profiles.patches.clone();
         self.show_modal(Panel::Apply(Apply::default()), window, cx);
+        let s = self.strings;
         self.modal_job(
-            "Planning changes…",
+            self.strings.planning,
             false,
-            move || workspace.plan_apply(&patches).map_err(|e| e.to_string()),
+            move || workspace.plan_apply(&patches).map_err(|e| s.error(&e)),
             |view, plan, _| {
                 if let Some(Panel::Apply(panel)) = view.modal.as_mut().map(|m| &mut m.panel) {
                     panel.plan = Some(Arc::new(plan));
@@ -68,10 +69,11 @@ impl LibraryBrowser {
             force_while_steam_running: *force && !self.state.steam_pids.is_empty(),
             ..panel.options.clone()
         };
+        let s = self.strings;
         self.modal_job(
-            "Applying reviewed patches…",
+            self.strings.applying,
             true,
-            move || apply_reviewed(&workspace, &patches, &plan, &options),
+            move || apply_reviewed(s, &workspace, &patches, &plan, &options),
             |view, report, cx| {
                 if let Some(Panel::Apply(panel)) = view.modal.as_mut().map(|m| &mut m.panel) {
                     panel.report = Some(report);
@@ -93,24 +95,31 @@ impl LibraryBrowser {
                     div()
                         .text_color(p.enabled)
                         .text_size(px(18.))
-                        .child("Patches applied"),
+                        .child(self.strings.applied),
                 )
                 .child(format!(
-                    "Applied apps  ·  {}",
-                    app_ids(&report.applied_apps)
+                    "{}  ·  {}",
+                    self.strings.applied_apps,
+                    app_ids(&report.applied_apps, self.strings)
                 ))
-                .child(changed_files(report))
+                .child(changed_files(report, self.strings))
                 .child(format!(
-                    "Backup ID  ·  {}",
-                    report.backup_id.as_deref().unwrap_or("No backup created")
+                    "{}  ·  {}",
+                    self.strings.backup_id,
+                    report
+                        .backup_id
+                        .as_deref()
+                        .unwrap_or(self.strings.no_backup_created)
                 ))
                 .child(format!(
-                    "Skipped missing apps  ·  {}",
-                    app_ids(&report.skipped_missing_apps)
+                    "{}  ·  {}",
+                    self.strings.skipped,
+                    app_ids(&report.skipped_missing_apps, self.strings)
                 ))
                 .child(format!(
-                    "Unchanged apps  ·  {}",
-                    app_ids(&report.unchanged_apps)
+                    "{}  ·  {}",
+                    self.strings.unchanged,
+                    app_ids(&report.unchanged_apps, self.strings)
                 )),
             );
         }
@@ -128,16 +137,22 @@ impl LibraryBrowser {
                     .text_color(p.blue)
                     .text_size(px(16.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("{}  ·  Profile {profile}", apply_summary(plan))),
+                    .child(format!(
+                        "{}  ·  {} {profile}",
+                        apply_summary(plan, self.strings),
+                        self.strings.profile
+                    )),
             )
             .child(
                 div()
                     .text_size(px(13.))
                     .text_color(p.secondary)
                     .child(format!(
-                        "Skipped missing apps  ·  {}     Unchanged apps  ·  {}",
-                        app_ids(&plan.skipped_missing_apps),
-                        app_ids(&plan.unchanged_apps)
+                        "{}  ·  {}     {}  ·  {}",
+                        self.strings.skipped,
+                        app_ids(&plan.skipped_missing_apps, self.strings),
+                        self.strings.unchanged,
+                        app_ids(&plan.unchanged_apps, self.strings)
                     )),
             );
         let apps = plan
@@ -158,8 +173,9 @@ impl LibraryBrowser {
                             .text_color(p.blue)
                             .font_weight(FontWeight::MEDIUM)
                             .child(format!(
-                                "{}   /   AppID {}",
+                                "{}   /   {} {}",
                                 appinfo_filename(app.shard),
+                                self.strings.app_id,
                                 app.appid
                             )),
                     )
@@ -183,21 +199,21 @@ impl LibraryBrowser {
                     }))
             };
         body.child(self.modal_scroll(modal, changes))
-            .children(self.steam_warning(modal, "apply", cx))
+            .children(self.steam_warning(modal, self.strings.force_apply, cx))
             .child(
                 h_flex()
                     .gap(px(16.))
                     .flex_wrap()
                     .child(option(
                         "automatic",
-                        "Create automatic backup",
+                        self.strings.automatic_backup,
                         panel.options.create_backup,
                         |o, v| o.create_backup = v,
                     ))
                     .children((plan.version != AppInfoVersion::V40).then(|| {
                         option(
                             "compact",
-                            "Compact string tables",
+                            self.strings.compact_strings,
                             panel.options.compact_strings,
                             |o, v| o.compact_strings = v,
                         )
@@ -213,13 +229,13 @@ impl LibraryBrowser {
                             .text_color(p.secondary)
                             .text_size(px(13.))
                             .child(if plan.is_empty() {
-                                "No changes to apply."
+                                self.strings.nothing_to_apply
                             } else {
-                                "Only saved, enabled patches will be written to Steam."
+                                self.strings.apply_note
                             }),
                     )
                     .child(
-                        button("apply-patches", "Apply Patches")
+                        button("apply-patches", self.strings.apply_patches)
                             .primary()
                             .disabled(
                                 plan.is_empty() || !can_write(&self.state.steam_pids, modal.force),

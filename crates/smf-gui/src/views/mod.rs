@@ -1,6 +1,7 @@
 mod detail;
 mod forms;
 mod modals;
+mod shortcuts;
 mod sidebar;
 mod top_bar;
 
@@ -17,18 +18,24 @@ use gpui_kit::{
     },
     *,
 };
-use smf_core::{SteamInstallation, detect_running_steam_pids, discover_steam_installations};
+use smf_core::{
+    AppConfigState, SteamInstallation, detect_running_steam_pids, discover_steam_installations,
+};
 
 use crate::{
     format::{VdfTree, vdf_tree},
+    i18n::{Strings, tr},
     loader::{Options, load_profiles},
-    state::{DetailTab, GuiState},
+    state::{DetailTab, GuiState, Loading},
     theme::ThemePalette,
 };
 
 pub struct LibraryBrowser {
     options: Options,
     state: GuiState,
+    config: AppConfigState,
+    strings: &'static Strings,
+    _shortcuts: Subscription,
     palette: ThemePalette,
     search: Entity<InputState>,
     _search_events: Subscription,
@@ -48,12 +55,13 @@ pub struct LibraryBrowser {
 impl LibraryBrowser {
     pub fn new(
         options: Options,
+        config: AppConfigState,
         palette: ThemePalette,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search name, AppID or publisher"));
+        let strings = tr(config.ui_language);
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(strings.search_hint));
         let events = cx.subscribe(&search, |this: &mut Self, input, event, cx| {
             if matches!(event, InputEvent::Change) {
                 let query = input.read(cx).value();
@@ -86,6 +94,9 @@ impl LibraryBrowser {
 
         let mut view = Self {
             options,
+            config,
+            strings,
+            _shortcuts: Self::register_shortcuts(window, cx),
             palette,
             search,
             state: GuiState::default(),
@@ -106,10 +117,10 @@ impl LibraryBrowser {
     }
 
     fn reload(&mut self, selected: Option<SteamInstallation>, cx: &mut Context<Self>) {
-        if self.state.loading {
+        if self.state.loading.is_some() {
             return;
         }
-        self.state.start_loading("Scanning Steam library…");
+        self.state.start_loading(Loading::Scan);
         cx.notify();
         let options = self.options.clone();
         let scan = cx.background_spawn(async move {
@@ -129,7 +140,7 @@ impl LibraryBrowser {
                         view.reveal_selection();
                         view.load_detail(cx);
                     }
-                    Err(err) => view.state.load_failed(err.to_string()),
+                    Err(err) => view.state.load_failed(err),
                 }
                 cx.notify();
             });
@@ -141,11 +152,11 @@ impl LibraryBrowser {
         let Some(library) = &self.state.library else {
             return;
         };
-        if self.state.loading || id == library.profiles.active_profile_id {
+        if self.state.loading.is_some() || id == library.profiles.active_profile_id {
             return;
         }
         let store = library.workspace.profiles.clone();
-        self.state.start_loading("Switching profile…");
+        self.state.start_loading(Loading::SwitchProfile);
         cx.notify();
         let change = cx.background_spawn(async move { load_profiles(&store, Some(id)) });
         cx.spawn(async move |view, cx| {
@@ -157,7 +168,7 @@ impl LibraryBrowser {
                         view.reveal_selection();
                         view.load_detail(cx);
                     }
-                    Err(err) => view.state.load_failed(err.to_string()),
+                    Err(err) => view.state.load_failed(err),
                 }
                 cx.notify();
             });
@@ -212,10 +223,11 @@ impl LibraryBrowser {
                     }
                     Ok(None) => {
                         view.state.detail_error = Some(format!(
-                            "App {appid} is no longer in the cache. Reload the library."
+                            "{} {appid} · {}",
+                            view.strings.app, view.strings.cache_missing
                         ))
                     }
-                    Err(err) => view.state.detail_error = Some(err.to_string()),
+                    Err(err) => view.state.detail_error = Some(view.strings.error(&err)),
                 }
                 cx.notify();
             });
@@ -269,7 +281,7 @@ impl Render for LibraryBrowser {
             .font_family(cx.theme().font_family.clone())
             .text_size(px(14.))
             .text_color(self.palette.text)
-            .child(self.top_bar(window.viewport_size().width < px(1150.), cx))
+            .child(self.top_bar(window.viewport_size().width < px(1260.), cx))
             .child(
                 h_flex()
                     .flex_1()

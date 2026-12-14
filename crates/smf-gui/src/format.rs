@@ -1,25 +1,23 @@
 use std::collections::BTreeSet;
 
-use crate::editor::RawValueType;
+use crate::{editor::RawValueType, i18n::Strings};
 use smf_core::{
     AppDetail, AppInfoVersion, AppMetadataView, ApplyPlan, ApplyReport, BackupManifest,
     CatalogSort, RestoreReport, VdfMap, VdfValue,
 };
 
-pub const SORTS: [(CatalogSort, &str); 4] = [
-    (CatalogSort::NameAsc, "Name"),
-    (CatalogSort::AppIdAsc, "AppID"),
-    (CatalogSort::InstalledFirst, "Installed"),
-    (CatalogSort::ModifiedFirst, "Modified"),
-];
-
-pub fn count(n: usize, noun: &str) -> String {
-    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
+pub fn sorts(s: &Strings) -> [(CatalogSort, &'static str); 4] {
+    [
+        (CatalogSort::NameAsc, s.name),
+        (CatalogSort::AppIdAsc, s.app_id),
+        (CatalogSort::InstalledFirst, s.installed),
+        (CatalogSort::ModifiedFirst, s.modified),
+    ]
 }
 
-pub fn app_ids(ids: &[u32]) -> String {
+pub fn app_ids(ids: &[u32], s: &Strings) -> String {
     if ids.is_empty() {
-        "None".into()
+        s.none.into()
     } else {
         ids.iter()
             .map(u32::to_string)
@@ -41,39 +39,48 @@ pub fn appinfo_filename(shard: Option<u8>) -> String {
     shard.map_or_else(|| "appinfo.vdf".into(), smf_vdf::shard_filename)
 }
 
-pub fn apply_summary(plan: &ApplyPlan) -> String {
-    let apps = count(plan.total_changed_apps(), "app");
+pub fn apply_summary(plan: &ApplyPlan, s: &Strings) -> String {
+    let apps = s.app_count(plan.total_changed_apps());
     if plan.version == AppInfoVersion::V42 {
-        format!(
-            "{apps} across {}",
-            count(plan.total_changed_shards(), "shard")
-        )
+        let shards = s.shard_count(plan.total_changed_shards());
+        if s.zh() {
+            format!("{apps}，共 {shards}")
+        } else {
+            format!("{apps} across {shards}")
+        }
+    } else if s.zh() {
+        format!("{apps}，位于 appinfo.vdf")
     } else {
         format!("{apps} in appinfo.vdf")
     }
 }
 
-pub fn backup_summary(backup: &BackupManifest) -> String {
+pub fn backup_summary(backup: &BackupManifest, s: &Strings) -> String {
     match &backup.monolithic {
         Some(record) => format!("appinfo.vdf ({})", version_label(record.version)),
-        None => count(backup.shards.len(), "shard"),
+        None => s.shard_count(backup.shards.len()),
     }
 }
 
-pub fn changed_files(report: &ApplyReport) -> String {
+pub fn changed_files(report: &ApplyReport, s: &Strings) -> String {
     if report.touched_monolithic {
-        "Changed file  ·  appinfo.vdf".into()
-    } else {
-        format!("Changed shards  ·  {}", shard_names(&report.touched_shards))
-    }
-}
-
-pub fn restored_files(report: &RestoreReport) -> String {
-    if report.restored_monolithic {
-        "Restored  ·  appinfo.vdf".into()
+        format!("{}  ·  appinfo.vdf", s.changed_file)
     } else {
         format!(
-            "Restored shards  ·  {}",
+            "{}  ·  {}",
+            s.changed_shards,
+            shard_names(&report.touched_shards)
+        )
+    }
+}
+
+pub fn restored_files(report: &RestoreReport, s: &Strings) -> String {
+    if report.restored_monolithic {
+        format!("{}  ·  appinfo.vdf", s.restored)
+    } else {
+        format!(
+            "{}  ·  {}",
+            s.restored_shards,
             shard_names(&report.restored_shards)
         )
     }
@@ -88,11 +95,13 @@ fn shard_names(shards: &[u8]) -> String {
         .join(", ")
 }
 
-pub fn install_status(detail: &AppDetail) -> String {
+pub fn install_status(detail: &AppDetail, s: &Strings) -> String {
     match (detail.installed, detail.size_on_disk) {
-        (false, _) => "Not Installed".into(),
-        (true, None) => "Installed".into(),
-        (true, Some(bytes)) => format!("Installed ({:.2} GiB)", bytes as f64 / 1_073_741_824.),
+        (false, _) => s.not_installed.into(),
+        (true, None) => s.installed.into(),
+        (true, Some(bytes)) => {
+            format!("{} ({:.2} GiB)", s.installed, bytes as f64 / 1_073_741_824.)
+        }
     }
 }
 
@@ -118,7 +127,11 @@ pub struct Field {
     pub effective: Option<String>,
 }
 
-pub fn metadata_fields(before: &AppMetadataView, after: &AppMetadataView) -> Vec<Field> {
+pub fn metadata_fields(
+    before: &AppMetadataView,
+    after: &AppMetadataView,
+    s: &Strings,
+) -> Vec<Field> {
     fn date_value(timestamp: i32) -> String {
         format!("{}  ({timestamp})", date(timestamp))
     }
@@ -132,35 +145,35 @@ pub fn metadata_fields(before: &AppMetadataView, after: &AppMetadataView) -> Vec
         });
     };
     for (label, a, b) in [
-        ("Name", &before.name, &after.name),
-        ("Sort As", &before.sort_as, &after.sort_as),
-        ("Type", &before.app_type, &after.app_type),
-        ("Developer", &before.developer, &after.developer),
-        ("Publisher", &before.publisher, &after.publisher),
-        ("OS", &before.oslist, &after.oslist),
+        (s.name, &before.name, &after.name),
+        (s.sort_as, &before.sort_as, &after.sort_as),
+        (s.kind, &before.app_type, &after.app_type),
+        (s.developer, &before.developer, &after.developer),
+        (s.publisher, &before.publisher, &after.publisher),
+        (s.os, &before.oslist, &after.oslist),
         (
-            "Controller Support",
+            s.controller,
             &before.controller_support,
             &after.controller_support,
         ),
-        ("Release State", &before.release_state, &after.release_state),
-        ("Install Directory", &before.installdir, &after.installdir),
-        ("Icon", &before.icon, &after.icon),
+        (s.release_state, &before.release_state, &after.release_state),
+        (s.install_dir, &before.installdir, &after.installdir),
+        (s.icon, &before.icon, &after.icon),
     ] {
         push(label, a.clone(), b.clone());
     }
     push(
-        "Steam Release",
+        s.steam_release,
         before.steam_release_date.map(date_value),
         after.steam_release_date.map(date_value),
     );
     push(
-        "Original Release",
+        s.original_release,
         before.original_release_date.map(date_value),
         after.original_release_date.map(date_value),
     );
     push(
-        "Parent AppID",
+        s.parent_app,
         before.parent_appid.map(|n| n.to_string()),
         after.parent_appid.map(|n| n.to_string()),
     );
@@ -171,7 +184,7 @@ pub fn metadata_fields(before: &AppMetadataView, after: &AppMetadataView) -> Vec
         .collect();
     for language in languages {
         push(
-            &format!("Name · {language}"),
+            &format!("{} · {language}", s.name),
             before.localized_names.get(language).cloned(),
             after.localized_names.get(language).cloned(),
         );
@@ -258,14 +271,14 @@ pub fn vdf_tree(map: &VdfMap) -> VdfTree {
     VdfTree { lines, widest }
 }
 
-pub fn diff_value(value: Option<&VdfValue>) -> String {
+pub fn diff_value(value: Option<&VdfValue>, s: &Strings) -> String {
     match value {
-        None => "(absent)".into(),
+        None => s.absent.into(),
         Some(VdfValue::Map(map)) => {
             let values = map
                 .entries()
                 .iter()
-                .map(|(key, v)| format!("{key:?} = {}", diff_value(Some(v))))
+                .map(|(key, v)| format!("{key:?} = {}", diff_value(Some(v), s)))
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("Map {{ {values} }}")
@@ -280,6 +293,7 @@ pub fn diff_value(value: Option<&VdfValue>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::EN;
 
     #[test]
     fn utc_dates_and_empty_fields_are_unambiguous() {
@@ -317,12 +331,12 @@ mod tests {
         assert_eq!(lines[2].kind, "Int32");
         assert_eq!(lines[3].value, "[D800]");
         assert_eq!(lines[4].value, "[FF, 01]");
-        let preview = diff_value(Some(&VdfValue::Map(map)));
+        let preview = diff_value(Some(&VdfValue::Map(map)), &EN);
         assert!(preview.contains("Int32  -42"));
         assert!(preview.contains("WideString  [D800]"));
         assert_ne!(
-            diff_value(None),
-            diff_value(Some(&VdfValue::String(String::new())))
+            diff_value(None, &EN),
+            diff_value(Some(&VdfValue::String(String::new())), &EN)
         );
     }
 }

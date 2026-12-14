@@ -64,43 +64,45 @@ impl LibraryBrowser {
             .as_ref()
             .map(|p| p.display().to_string());
         let fields = [
-            ("Name", m.name.as_deref()),
-            ("Sort As", m.sort_as.as_deref()),
-            ("Developer", m.developer.as_deref()),
-            ("Publisher", m.publisher.as_deref()),
-            ("OS", m.oslist.as_deref()),
-            ("Controller Support", m.controller_support.as_deref()),
-            ("Release State", m.release_state.as_deref()),
-            ("Release Date", released.as_deref()),
-            ("Install Directory", m.installdir.as_deref()),
-            ("Library Folder", folder.as_deref()),
+            (self.strings.name, m.name.as_deref()),
+            (self.strings.sort_as, m.sort_as.as_deref()),
+            (self.strings.developer, m.developer.as_deref()),
+            (self.strings.publisher, m.publisher.as_deref()),
+            (self.strings.os, m.oslist.as_deref()),
+            (self.strings.controller, m.controller_support.as_deref()),
+            (self.strings.release_state, m.release_state.as_deref()),
+            (self.strings.release_date, released.as_deref()),
+            (self.strings.install_dir, m.installdir.as_deref()),
+            (self.strings.library_folder, folder.as_deref()),
         ];
-        let metadata = self.card(IconName::Info, "App details").child(
+        let metadata = self.card(IconName::Info, self.strings.details).child(
             v_flex().px(px(16.)).py(px(8.)).children(
                 fields
                     .into_iter()
                     .map(|(label, value)| self.field(label, value)),
             ),
         );
-        let languages = self.card(IconName::Globe, "Localized names").child(
-            v_flex()
-                .px(px(16.))
-                .py(px(8.))
-                .when(m.localized_names.is_empty(), |panel| {
-                    panel.child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(self.palette.secondary)
-                            .py(px(6.))
-                            .child("No localized names in this cache."),
-                    )
-                })
-                .children(
-                    m.localized_names
-                        .iter()
-                        .map(|(language, value)| self.field(language, Some(value))),
-                ),
-        );
+        let languages = self
+            .card(IconName::Globe, self.strings.localized_names)
+            .child(
+                v_flex()
+                    .px(px(16.))
+                    .py(px(8.))
+                    .when(m.localized_names.is_empty(), |panel| {
+                        panel.child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(self.palette.secondary)
+                                .py(px(6.))
+                                .child(self.strings.no_names),
+                        )
+                    })
+                    .children(
+                        m.localized_names
+                            .iter()
+                            .map(|(language, value)| self.field(language, Some(value))),
+                    ),
+            );
         h_flex()
             .items_start()
             .gap(px(16.))
@@ -122,16 +124,16 @@ impl LibraryBrowser {
     fn assets(&self, art: &AppArtwork) -> Div {
         let p = self.palette;
         let assets = [
-            ("Icon", &art.icon),
-            ("Header", &art.header),
-            ("Hero", &art.hero),
-            ("Logo", &art.logo),
-            ("Capsule", &art.capsule),
+            (self.strings.icon, &art.icon),
+            (self.strings.header, &art.header),
+            (self.strings.hero, &art.hero),
+            (self.strings.logo, &art.logo),
+            (self.strings.capsule, &art.capsule),
         ];
         let ready = assets.iter().filter(|(_, path)| path.is_some()).count();
         self.card(
             IconName::GalleryVerticalEnd,
-            format!("Local artwork  ·  {ready}/5"),
+            format!("{}  ·  {ready}/5", self.strings.artwork),
         )
         .child(
             v_flex()
@@ -185,7 +187,11 @@ impl LibraryBrowser {
                                         .text_color(p.secondary)
                                         .text_size(px(11.))
                                         .child(dot(color))
-                                        .child(if path.is_some() { "Ready" } else { "Missing" }),
+                                        .child(if path.is_some() {
+                                            self.strings.ready
+                                        } else {
+                                            self.strings.missing
+                                        }),
                                 )
                         }),
                 ),
@@ -197,7 +203,7 @@ impl LibraryBrowser {
             .gap(px(8.))
             .child(self.reset_button(detail, cx))
             .child(
-                crate::views::forms::button("review", "Review & Apply All…")
+                crate::views::forms::button("review", self.strings.review)
                     .primary()
                     .on_click(cx.listener(|view, _, window, cx| view.open_apply(window, cx))),
             );
@@ -207,8 +213,8 @@ impl LibraryBrowser {
             .children(self.feedback());
         if detail.pending_changes.is_empty() {
             return body.child(self.notice(
-                "No pending changes",
-                "The effective values match the local Steam cache.",
+                self.strings.no_changes,
+                self.strings.same_cache,
                 Notice::Empty,
             ));
         }
@@ -235,12 +241,20 @@ impl LibraryBrowser {
                 .child(div().flex_1().min_w_0().child(text))
         };
         let path = if item.path.is_empty() {
-            "Root".into()
+            self.strings.root.into()
         } else {
             item.path.join(" / ")
         };
         self.card(IconName::Replace, path)
-            .child(change("-", diff_value(item.before.as_ref()), p.error))
-            .child(change("+", diff_value(item.after.as_ref()), p.enabled))
+            .child(change(
+                "-",
+                diff_value(item.before.as_ref(), self.strings),
+                p.error,
+            ))
+            .child(change(
+                "+",
+                diff_value(item.after.as_ref(), self.strings),
+                p.enabled,
+            ))
     }
 }

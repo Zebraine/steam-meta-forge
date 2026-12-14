@@ -37,15 +37,16 @@ impl LibraryBrowser {
         let Some(library) = &self.state.library else {
             return;
         };
-        if self.state.loading || self.modal.is_some() {
+        if self.state.loading.is_some() || self.modal.is_some() {
             return;
         }
         let workspace = library.workspace.clone();
         self.show_modal(Panel::Backups(Backups::default()), window, cx);
+        let s = self.strings;
         self.modal_job(
-            "Reading backup manifests…",
+            self.strings.reading_backups,
             false,
-            move || workspace.list_backups().map_err(|e| e.to_string()),
+            move || workspace.list_backups().map_err(|e| s.error(&e)),
             |view, entries, _| {
                 if let Some(Panel::Backups(panel)) = view.modal.as_mut().map(|m| &mut m.panel) {
                     panel.entries = entries;
@@ -88,13 +89,14 @@ impl LibraryBrowser {
         }
         let workspace = library.workspace.clone();
         let force = *force && !self.state.steam_pids.is_empty();
+        let s = self.strings;
         self.modal_job(
-            "Verifying and restoring backup…",
+            self.strings.restoring,
             true,
             move || {
                 workspace
                     .restore_backup(&id, force)
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| s.error(&e))
             },
             |view, report, cx| {
                 if let Some(Panel::Backups(panel)) = view.modal.as_mut().map(|m| &mut m.panel) {
@@ -117,20 +119,22 @@ impl LibraryBrowser {
                     div()
                         .text_size(px(18.))
                         .text_color(p.enabled)
-                        .child("Backup restored"),
+                        .child(self.strings.backup_restored),
                 )
-                .child(format!("Backup ID  ·  {}", report.backup_id))
-                .child(restored_files(report))
                 .child(format!(
-                    "Affected apps  ·  {}",
-                    app_ids(&report.affected_apps)
+                    "{}  ·  {}",
+                    self.strings.backup_id, report.backup_id
+                ))
+                .child(restored_files(report, self.strings))
+                .child(format!(
+                    "{}  ·  {}",
+                    self.strings.affected,
+                    app_ids(&report.affected_apps, self.strings)
                 )),
             );
         }
         if panel.entries.is_empty() {
-            return body.when(modal.error.is_none(), |s| {
-                s.child("No backups yet. Enable automatic backup when applying changes.")
-            });
+            return body.when(modal.error.is_none(), |s| s.child(self.strings.no_backups));
         }
         let destination = self
             .state
@@ -165,40 +169,49 @@ impl LibraryBrowser {
                                     .child(local_time(entry.created_at_unix)),
                             )
                             .when(!compatible, |row| {
-                                row.child(
-                                    div()
-                                        .text_color(p.warning)
-                                        .child(format!("Requires {}", version_label(version))),
-                                )
+                                row.child(div().text_color(p.warning).child(format!(
+                                    "{} {}",
+                                    self.strings.requires,
+                                    version_label(version)
+                                )))
                             })
                             .when(compatible && !confirming, |row| {
-                                row.child(button(("restore", index), "Restore").on_click(
-                                    cx.listener(move |view, _, _, cx| {
-                                        view.confirm_backup(Some(id.clone()), cx)
-                                    }),
-                                ))
+                                row.child(
+                                    button(("restore", index), self.strings.restore).on_click(
+                                        cx.listener(move |view, _, _, cx| {
+                                            view.confirm_backup(Some(id.clone()), cx)
+                                        }),
+                                    ),
+                                )
                             }),
                     )
                     .child(format!(
-                        "{}  ·  Apps {}",
-                        backup_summary(entry),
-                        app_ids(&entry.affected_apps)
+                        "{}  ·  {} {}",
+                        backup_summary(entry, self.strings),
+                        self.strings.app,
+                        app_ids(&entry.affected_apps, self.strings)
                     ))
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(p.secondary)
-                            .child(format!("Source  ·  {}", entry.source_appinfo_dir.display())),
+                            .child(format!(
+                                "{}  ·  {}",
+                                self.strings.source,
+                                entry.source_appinfo_dir.display()
+                            )),
                     )
                     .when(confirming, |s| {
-                        s.child(div().text_color(p.warning).child(format!(
-                            "Restore to {destination}? Changes since this backup will be lost."
-                        )))
+                        s.child(
+                            div()
+                                .text_color(p.warning)
+                                .child(self.strings.restore_prompt(&destination)),
+                        )
                         .child(
                             h_flex()
                                 .gap(px(8.))
                                 .child(
-                                    button("confirm-restore", "Confirm Restore")
+                                    button("confirm-restore", self.strings.confirm_restore)
                                         .primary()
                                         .disabled(!can_write(&self.state.steam_pids, modal.force))
                                         .on_click(
@@ -207,13 +220,13 @@ impl LibraryBrowser {
                                             }),
                                         ),
                                 )
-                                .child(button("cancel-restore", "Cancel").on_click(
+                                .child(button("cancel-restore", self.strings.cancel).on_click(
                                     cx.listener(|view, _, _, cx| view.confirm_backup(None, cx)),
                                 )),
                         )
                     })
             }));
-        body.children(self.steam_warning(modal, "restore", cx))
+        body.children(self.steam_warning(modal, self.strings.force_restore, cx))
             .child(self.modal_scroll(modal, list))
     }
 }

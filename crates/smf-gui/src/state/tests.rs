@@ -1,3 +1,4 @@
+use crate::i18n::EN;
 use std::{fs, path::Path};
 
 use clap::Parser;
@@ -106,14 +107,13 @@ fn fixture() -> (TempDir, Options) {
 
 fn loaded(options: Options) -> GuiState {
     let mut state = GuiState::default();
-    state.start_loading("Loading");
-    assert!(state.loading);
+    state.start_loading(Loading::Scan);
+    assert!(state.loading.is_some());
     let library = options
         .load(None, &mut state.discovered_installations)
         .unwrap();
     state.set_library(library);
-    assert!(!state.loading);
-    assert!(state.status_message.is_none());
+    assert!(state.loading.is_none());
     state
 }
 
@@ -143,14 +143,14 @@ fn loading_selects_installed_and_resolves_local_assets() {
         .load_app_detail(87, &library.profiles.patches)
         .unwrap()
         .unwrap();
-    assert_eq!(install_status(&app), "Installed (1.50 GiB)");
+    assert_eq!(install_status(&app, &EN), "Installed (1.50 GiB)");
     assert_eq!(appinfo_filename(app.shard), "appinfo_02.vdf");
     let game = library
         .workspace
         .load_app_detail(286, &library.profiles.patches)
         .unwrap()
         .unwrap();
-    assert_eq!(install_status(&game), "Not Installed");
+    assert_eq!(install_status(&game, &EN), "Not Installed");
 }
 
 #[test]
@@ -214,7 +214,7 @@ fn switching_profile_persists_and_rebuilds_details_and_filtered_badges() {
     let detail = ws.load_app_detail(87, &profiles.patches).unwrap().unwrap();
     assert_eq!(detail.effective_metadata.name.as_deref(), Some("Edited"));
     assert_eq!(detail.pending_changes.len(), 2);
-    let comparison = metadata_fields(&detail.metadata, &detail.effective_metadata);
+    let comparison = metadata_fields(&detail.metadata, &detail.effective_metadata, &EN);
     assert_eq!(
         comparison
             .iter()
@@ -262,12 +262,19 @@ fn switching_installation_deduplicates_custom_root_and_drops_obsolete_type() {
 fn failed_reload_preserves_the_last_successful_snapshot() {
     let (_temp, mut options) = fixture();
     let mut state = loaded(options.clone());
-    state.start_loading("Reloading");
+    state.start_loading(Loading::Scan);
     options.appinfo = None;
     let error = options.load(None, &mut Vec::new()).err().unwrap();
-    state.load_failed(error.to_string());
-    assert!(!state.loading);
-    assert!(state.error_message.as_ref().unwrap().contains("Steam"));
+    state.load_failed(error);
+    assert!(state.loading.is_none());
+    assert!(
+        state
+            .error_message
+            .as_ref()
+            .unwrap()
+            .to_string()
+            .contains("Steam")
+    );
     assert_eq!(state.selected_appid, Some(87));
     assert_eq!(state.filtered_entries().len(), 3);
 }
@@ -392,10 +399,10 @@ fn monolithic_round_trip(magic: u32, label: &str) {
     assert_eq!(state.appinfo_version().map(version_label), Some(label));
     assert_eq!(state.filtered_entries().next().unwrap().shard, None);
     state
-        .mutate_active_profile(|patches, detail| {
+        .mutate_active_profile(&EN, |patches, detail| {
             let mut draft = MetadataDraft::from_detail(detail);
             draft.name = "Edited".into();
-            apply_metadata_draft(patches, detail, &draft)?;
+            apply_metadata_draft(&EN, patches, detail, &draft)?;
             Ok(())
         })
         .unwrap();
@@ -406,7 +413,7 @@ fn monolithic_round_trip(magic: u32, label: &str) {
     let ws = &library.workspace;
     let patches = &library.profiles.patches;
     let plan = ws.plan_apply(patches).unwrap();
-    assert_eq!(apply_summary(&plan), "1 app in appinfo.vdf");
+    assert_eq!(apply_summary(&plan, &EN), "1 app in appinfo.vdf");
     assert_eq!(plan.monolithic_apps[0].changes, detail.pending_changes);
     assert_eq!(
         appinfo_filename(plan.monolithic_apps[0].shard),
@@ -414,6 +421,7 @@ fn monolithic_round_trip(magic: u32, label: &str) {
     );
     assert_eq!(fs::read(&path).unwrap(), bytes);
     let report = apply_reviewed(
+        &EN,
         ws,
         patches,
         &plan,
@@ -423,18 +431,18 @@ fn monolithic_round_trip(magic: u32, label: &str) {
         },
     )
     .unwrap();
-    assert_eq!(changed_files(&report), "Changed file  ·  appinfo.vdf");
+    assert_eq!(changed_files(&report, &EN), "Changed file  ·  appinfo.vdf");
     let applied = ws.load_app_detail(87, patches).unwrap().unwrap();
     assert_eq!(applied.metadata.name.as_deref(), Some("Edited"));
     assert!(applied.pending_changes.is_empty());
     let backups = ws.list_backups().unwrap();
     assert_eq!(backups.len(), 1);
     assert_eq!(
-        backup_summary(&backups[0]),
+        backup_summary(&backups[0], &EN),
         format!("appinfo.vdf ({label})")
     );
     let restored = ws.restore_backup(&backups[0].id, true).unwrap();
-    assert_eq!(restored_files(&restored), "Restored  ·  appinfo.vdf");
+    assert_eq!(restored_files(&restored, &EN), "Restored  ·  appinfo.vdf");
     assert_eq!(fs::read(&path).unwrap(), bytes);
 
     // A reload after a Steam upgrade must not reopen the stale selected file.
@@ -466,17 +474,17 @@ fn profile_edits_preview_apply_and_restore_the_exact_original_shard() {
     let path = ws.store.v42().unwrap().shard_path(shard);
     let original = fs::read(&path).unwrap();
     state
-        .mutate_active_profile(|patches, app| {
+        .mutate_active_profile(&EN, |patches, app| {
             let mut draft = MetadataDraft::from_detail(app);
             draft.name = "Edited".into();
             draft.publisher = "Custom".into();
             draft.steam_release_date = "-10".into();
-            apply_metadata_draft(patches, app, &draft)?;
+            apply_metadata_draft(&EN, patches, app, &draft)?;
             Ok(())
         })
         .unwrap();
     state
-        .mutate_active_profile(|patches, app| {
+        .mutate_active_profile(&EN, |patches, app| {
             let mut entry = smf_core::LaunchEntry {
                 id: "0".into(),
                 executable: "start.sh".into(),
@@ -488,8 +496,9 @@ fn profile_edits_preview_apply_and_restore_the_exact_original_shard() {
         })
         .unwrap();
     state
-        .mutate_active_profile(|patches, app| {
+        .mutate_active_profile(&EN, |patches, app| {
             edit_raw_field(
+                &EN,
                 patches,
                 app.appid,
                 "appinfo/common/rating",
@@ -516,7 +525,7 @@ fn profile_edits_preview_apply_and_restore_the_exact_original_shard() {
     let plan = ws.plan_apply(&saved).unwrap();
     assert_eq!(plan.total_changed_apps(), 1);
     assert_eq!(plan.total_changed_shards(), 1);
-    assert_eq!(apply_summary(&plan), "1 app across 1 shard");
+    assert_eq!(apply_summary(&plan, &EN), "1 app across 1 shard");
     assert_eq!(plan.shards[&shard].apps[0].changes, detail.pending_changes);
     assert_eq!(fs::read(&path).unwrap(), original);
     assert!(ws.list_backups().unwrap().is_empty());
@@ -526,10 +535,13 @@ fn profile_edits_preview_apply_and_restore_the_exact_original_shard() {
         compact_strings: true,
         ..Default::default()
     };
-    let report = apply_reviewed(&ws, &saved, &plan, &options).unwrap();
+    let report = apply_reviewed(&EN, &ws, &saved, &plan, &options).unwrap();
     assert_eq!(report.applied_apps, [87]);
     assert_eq!(report.touched_shards, [shard]);
-    assert_eq!(changed_files(&report), "Changed shards  ·  appinfo_02.vdf");
+    assert_eq!(
+        changed_files(&report, &EN),
+        "Changed shards  ·  appinfo_02.vdf"
+    );
     assert_ne!(fs::read(&path).unwrap(), original);
     let applied = ws.load_app_detail(87, &saved).unwrap().unwrap();
     assert_eq!(applied.metadata, detail.effective_metadata);
@@ -538,12 +550,12 @@ fn profile_edits_preview_apply_and_restore_the_exact_original_shard() {
     let backups = ws.list_backups().unwrap();
     assert_eq!(backups.len(), 1);
     assert_eq!(backups[0].affected_apps, [87]);
-    assert_eq!(backup_summary(&backups[0]), "1 shard");
+    assert_eq!(backup_summary(&backups[0], &EN), "1 shard");
     assert_eq!(report.backup_id.as_ref(), Some(&backups[0].id));
     let restored = ws.restore_backup(&backups[0].id, true).unwrap();
     assert_eq!(restored.restored_shards, [shard]);
     assert_eq!(
-        restored_files(&restored),
+        restored_files(&restored, &EN),
         "Restored shards  ·  appinfo_02.vdf"
     );
     assert_eq!(fs::read(&path).unwrap(), original);
@@ -572,8 +584,9 @@ fn badge_counts_filters_and_preview_follow_each_commit() {
     };
     check(&state, 0, 0, PatchState::None);
     state
-        .mutate_active_profile(|patches, app| {
+        .mutate_active_profile(&EN, |patches, app| {
             edit_raw_field(
+                &EN,
                 patches,
                 app.appid,
                 "appinfo/common/name",
@@ -585,7 +598,7 @@ fn badge_counts_filters_and_preview_follow_each_commit() {
     state.toggle_modified_only();
     assert_eq!(ids(&state), [87]);
     state
-        .mutate_active_profile(|patches, app| {
+        .mutate_active_profile(&EN, |patches, app| {
             toggle_app_patch_enabled(patches, app.appid);
             Ok(())
         })
@@ -600,7 +613,7 @@ fn badge_counts_filters_and_preview_follow_each_commit() {
             .is_empty()
     );
     state
-        .mutate_active_profile(|patches, app| {
+        .mutate_active_profile(&EN, |patches, app| {
             drop_app_patch(patches, app.appid);
             Ok(())
         })
@@ -623,7 +636,7 @@ fn failed_validation_preview_or_save_leaves_profile_and_view_untouched() {
         ("appinfo/common/name/nested", PatchValue::Int32(5)),
         ("appinfo/common/invalid", PatchValue::Float32(f32::NAN)),
     ] {
-        let error = state.mutate_active_profile(|updated, app| {
+        let error = state.mutate_active_profile(&EN, |updated, app| {
             updated.set_field(app.appid, key.split('/'), value);
             Ok(())
         });
@@ -645,8 +658,9 @@ fn stale_review_and_concurrent_profile_changes_are_rejected() {
     let mut state = editable(options);
     let ws = state.library.as_ref().unwrap().workspace.clone();
     state
-        .mutate_active_profile(|patches, app| {
+        .mutate_active_profile(&EN, |patches, app| {
             edit_raw_field(
+                &EN,
                 patches,
                 app.appid,
                 "appinfo/common/name",
@@ -663,15 +677,15 @@ fn stale_review_and_concurrent_profile_changes_are_rejected() {
     write_app(&ws.installation.root, 87, "Steam update", "Game");
     let path = ws.store.v42().unwrap().shard_path(shard_index_for_app(87));
     let updated = fs::read(&path).unwrap();
-    assert!(apply_reviewed(&ws, &saved, &plan, &options).is_err());
+    assert!(apply_reviewed(&EN, &ws, &saved, &plan, &options).is_err());
     let refreshed = ws.plan_apply(&saved).unwrap();
     ws.profiles
         .save_profile("default", &PatchSet::default())
         .unwrap();
-    assert!(apply_reviewed(&ws, &saved, &refreshed, &options).is_err());
+    assert!(apply_reviewed(&EN, &ws, &saved, &refreshed, &options).is_err());
     assert!(
         state
-            .mutate_active_profile(|patches, app| {
+            .mutate_active_profile(&EN, |patches, app| {
                 toggle_app_patch_enabled(patches, app.appid);
                 Ok(())
             })
@@ -683,4 +697,90 @@ fn stale_review_and_concurrent_profile_changes_are_rejected() {
     );
     assert_eq!(fs::read(path).unwrap(), updated);
     assert!(ws.list_backups().unwrap().is_empty());
+}
+
+#[test]
+fn settings_without_steam_round_trip_through_config_and_workspace() {
+    use crate::{loader::save_settings, theme::ThemePalette};
+    use smf_core::{AppConfigState, ThemePreset, UiLanguage};
+
+    let temp = tempdir().unwrap();
+    let config = temp.path().join("isolated");
+    let root = temp.path().join("fixture-steam");
+    let options = Options::try_parse_from([
+        "smf-gui",
+        "--config-dir",
+        config.to_str().unwrap(),
+        "--backups",
+        temp.path().join("backups").to_str().unwrap(),
+    ])
+    .unwrap();
+    assert!(!config.join("state.json").exists());
+    let mut draft = options.load_settings().unwrap();
+    assert_eq!(draft, AppConfigState::default());
+    assert!(matches!(
+        options.clone().load(None, &mut vec![]),
+        Err(smf_core::CoreError::SteamNotFound)
+    ));
+
+    // Simulate an independent profile switch while this dialog is open.
+    let store = options.profile_store().unwrap();
+    store.create_profile("other", Some("Other")).unwrap();
+    store.set_active_profile("other").unwrap();
+    write_app(&root, 901, "Fixture", "Game");
+    draft.steam_root_override = Some(root.clone());
+    draft.ui_language = UiLanguage::ZhCn;
+    draft.preferred_languages = draft.ui_language.default_steam_languages();
+    draft.theme.preset = ThemePreset::Custom;
+    draft.theme.custom.accent = Some("#e08933".into());
+    draft.theme.custom.content = Some("#142633".into());
+    draft.shortcuts.open_settings = "Ctrl+K".into();
+    draft.shortcuts.next_app = "Shift+Alt+Down".into();
+    let saved = save_settings(&store, draft).unwrap();
+    assert_eq!(saved.active_profile, "other");
+    assert_eq!(saved.shortcuts.open_settings, "ctrl-k");
+    assert_eq!(saved.shortcuts.next_app, "alt-shift-down");
+    assert_eq!(options.load_settings().unwrap(), saved);
+
+    let snapshot = options.load(None, &mut Vec::new()).unwrap();
+    let workspace = snapshot.workspace;
+    assert_eq!(workspace.profiles.load_state().unwrap(), saved);
+    assert_eq!(workspace.preferred_languages, ["schinese", "english"]);
+    assert_eq!(workspace.installation.root, root);
+    assert_eq!(snapshot.profiles.active_profile_id, "other");
+    assert_eq!(snapshot.catalog.entries()[0].appid, 901);
+    assert_eq!(
+        ThemePalette::from_settings(&saved.theme).accent,
+        gpui_kit::rgb(0xe08933).into()
+    );
+    assert!(
+        workspace
+            .load_app_detail(901, &snapshot.profiles.patches)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn invalid_settings_leave_the_persisted_bytes_unchanged() {
+    use crate::loader::save_settings;
+    let (_temp, options) = fixture();
+    let store = options.profile_store().unwrap();
+    let path = store.config_root().join("state.json");
+    let original = fs::read(&path).unwrap();
+    let state = options.load_settings().unwrap();
+    for invalid in [
+        (|s: &mut smf_core::AppConfigState| s.theme.custom.card = Some("#123".into()))
+            as fn(&mut smf_core::AppConfigState),
+        |s| s.shortcuts.open_settings = "Ctrl+Shift+A".into(),
+        |s| s.shortcuts.reload = "ctrl+ctrl+f".into(),
+        |s| s.preferred_languages.push(" ".into()),
+    ] {
+        let mut draft = state.clone();
+        draft.ui_language = smf_core::UiLanguage::ZhCn;
+        invalid(&mut draft);
+        assert!(save_settings(&store, draft).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(options.load_settings().unwrap(), state);
+    }
 }

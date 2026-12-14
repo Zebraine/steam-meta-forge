@@ -4,7 +4,7 @@ use smf_core::{
     ApplyOptions, ApplyPlan, ApplyReport, PatchSet, ProfileStore, SmfWorkspace, validate_profile_id,
 };
 
-use crate::{loader::load_profiles, state::Profiles};
+use crate::{i18n::Strings, loader::load_profiles, state::Profiles};
 
 pub fn can_write(steam_pids: &[u32], force: bool) -> bool {
     steam_pids.is_empty() || force
@@ -13,26 +13,27 @@ pub fn can_write(steam_pids: &[u32], force: bool) -> bool {
 // Keep the reviewed plan tied to its original workspace and patch snapshot.
 // The core checks for running Steam again immediately before its own write pass.
 pub fn apply_reviewed(
+    s: &Strings,
     workspace: &SmfWorkspace,
     patches: &PatchSet,
     reviewed: &ApplyPlan,
     options: &ApplyOptions,
 ) -> Result<ApplyReport, String> {
     if reviewed.is_empty() {
-        return Err("There are no changes to apply.".into());
+        return Err(s.nothing_to_apply.into());
     }
     if workspace
         .profiles
         .load_active_profile()
-        .map_err(|e| e.to_string())?
+        .map_err(|e| s.error(&e))?
         != *patches
-        || workspace.plan_apply(patches).map_err(|e| e.to_string())? != *reviewed
+        || workspace.plan_apply(patches).map_err(|e| s.error(&e))? != *reviewed
     {
-        return Err("The profile or Steam data changed. Reload and review the new diff.".into());
+        return Err(s.stale_diff.into());
     }
     workspace
         .apply_patches(patches, options)
-        .map_err(|e| e.to_string())
+        .map_err(|e| s.error(&e))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,20 +48,21 @@ pub enum ProfileAction {
 }
 
 impl ProfileAction {
-    pub fn title(&self) -> &'static str {
+    pub fn title(&self, s: &Strings) -> &'static str {
         match self {
-            Self::Create => "Create",
-            Self::Switch(_) => "Switch",
-            Self::Clone(_) => "Clone",
-            Self::Rename(_) => "Rename",
-            Self::Delete(_) => "Confirm Delete",
-            Self::Export(_) => "Export",
-            Self::Import => "Import",
+            Self::Create => s.create,
+            Self::Switch(_) => s.switch,
+            Self::Clone(_) => s.clone_profile,
+            Self::Rename(_) => s.rename,
+            Self::Delete(_) => s.confirm_delete,
+            Self::Export(_) => s.export,
+            Self::Import => s.import,
         }
     }
 
     pub fn execute(
         &self,
+        s: &Strings,
         store: &ProfileStore,
         id: &str,
         name: &str,
@@ -72,16 +74,16 @@ impl ProfileAction {
             self,
             Self::Create | Self::Clone(_) | Self::Rename(_) | Self::Import
         ) {
-            validate_profile_id(id).map_err(|e| e.to_string())?;
+            validate_profile_id(id).map_err(|e| s.error(&e))?;
         }
         if matches!(self, Self::Export(_) | Self::Import) && file.trim().is_empty() {
-            return Err("Enter a profile file path.".into());
+            return Err(s.file_required.into());
         }
         let path = Path::new(file);
         let result = match self {
             Self::Create => store.create_profile(id, name).map(|_| ()),
             Self::Switch(source) => {
-                return load_profiles(store, Some(source.clone())).map_err(|e| e.to_string());
+                return load_profiles(store, Some(source.clone())).map_err(|e| s.error(&e));
             }
             Self::Clone(source) => store.clone_profile(source, id, name).map(|_| ()),
             Self::Rename(source) => store.rename_profile(source, id, name),
@@ -91,23 +93,21 @@ impl ProfileAction {
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("vdf"))
                 {
-                    return Err(
-                        "Choose a JSON file for export. Steam VDF files cannot be export targets."
-                            .into(),
-                    );
+                    return Err(s.export_json.into());
                 }
                 store.export_profile(source, path)
             }
             Self::Import => store.import_profile(path, id, overwrite).map(|_| ()),
         };
-        result.map_err(|e| e.to_string())?;
-        load_profiles(store, None).map_err(|e| e.to_string())
+        result.map_err(|e| s.error(&e))?;
+        load_profiles(store, None).map_err(|e| s.error(&e))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::EN;
     use smf_core::PatchValue;
     use tempfile::tempdir;
 
@@ -128,7 +128,8 @@ mod tests {
         let root = tempdir().unwrap();
         let store = ProfileStore::open(root.path()).unwrap();
         store.ensure_initialized().unwrap();
-        let run = |action: ProfileAction, id, name| action.execute(&store, id, name, "", false);
+        let run =
+            |action: ProfileAction, id, name| action.execute(&EN, &store, id, name, "", false);
         assert!(
             run(Delete("default".into()), "", "")
                 .err()
@@ -186,13 +187,19 @@ mod tests {
         let dest = root.path().join("copy.json");
         let file = dest.to_str().unwrap();
         Clone("default".into())
-            .execute(&store, "demo", "Example", "", false)
+            .execute(&EN, &store, "demo", "Example", "", false)
             .unwrap();
         Export("demo".into())
-            .execute(&store, "", "", file, false)
+            .execute(&EN, &store, "", "", file, false)
             .unwrap();
-        assert!(Import.execute(&store, "default", "", file, false).is_err());
-        let profiles = Import.execute(&store, "default", "", file, true).unwrap();
+        assert!(
+            Import
+                .execute(&EN, &store, "default", "", file, false)
+                .is_err()
+        );
+        let profiles = Import
+            .execute(&EN, &store, "default", "", file, true)
+            .unwrap();
         assert_eq!(profiles.patches.name, "Example");
         assert_eq!(profiles.patches.apps, data.apps);
         assert!(
@@ -204,7 +211,7 @@ mod tests {
         let vdf = root.path().join("appinfo_00.vdf");
         assert!(
             Export("demo".into())
-                .execute(&store, "", "", vdf.to_str().unwrap(), false)
+                .execute(&EN, &store, "", "", vdf.to_str().unwrap(), false)
                 .is_err()
         );
         assert!(!vdf.exists());

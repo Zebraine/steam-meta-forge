@@ -3,17 +3,19 @@ use gpui_kit::{
         Disableable, IconName, Sizable,
         button::{Button, ButtonVariants},
         h_flex,
+        tooltip::Tooltip,
     },
     prelude::FluentBuilder,
     *,
 };
 
 use super::{LibraryBrowser, dot, icon};
-use crate::{TITLE, format::version_label};
+use crate::{TITLE, format::version_label, shortcuts::ShortcutAction};
 
 impl LibraryBrowser {
     pub(super) fn top_bar(&self, compact: bool, cx: &Context<Self>) -> Div {
         let p = self.palette;
+        let tip = self.shortcut_tip(ShortcutAction::OpenApply);
         let state = &self.state;
         let profiles = state.library.as_ref().map(|l| &l.profiles);
         let profile_name = profiles.map_or("—", |s| s.patches.name.as_str());
@@ -32,14 +34,14 @@ impl LibraryBrowser {
         let profile = Button::new("profiles")
             .ghost()
             .small()
-            .icon(IconName::CircleUser)
+            .icon(IconName::Frame)
             .w(px(if compact { 146. } else { 182. }))
-            .label(format!("Profile: {profile_name}"))
+            .label(format!("{} · {profile_name}", self.strings.profile))
             .tooltip(profiles.map_or_else(
-                || "No profile loaded".into(),
+                || self.strings.no_profile.into(),
                 |s| format!("{}  ·  {}", profile_name, s.active_profile_id),
             ))
-            .disabled(state.loading || profile_items.is_empty());
+            .disabled(state.loading.is_some() || profile_items.is_empty());
 
         let install = state.installation();
         let installations = state
@@ -47,7 +49,11 @@ impl LibraryBrowser {
             .iter()
             .map(|item| {
                 (
-                    format!("{:?}  ·  {}", item.kind, item.root.display()),
+                    format!(
+                        "{}  ·  {}",
+                        self.strings.installation(item.kind),
+                        item.root.display()
+                    ),
                     item.clone(),
                     Some(item) == install,
                 )
@@ -58,29 +64,32 @@ impl LibraryBrowser {
             .small()
             .icon(IconName::HardDrive)
             .w(px(if compact { 114. } else { 135. }))
-            .label(install.map_or_else(|| "Steam".into(), |item| format!("{:?}", item.kind)))
+            .label(install.map_or_else(
+                || "Steam".into(),
+                |item| self.strings.installation(item.kind).to_owned(),
+            ))
             .tooltip(install.map_or_else(
-                || "Select a Steam installation".into(),
+                || self.strings.select_install.into(),
                 |item| item.root.display().to_string(),
             ))
-            .disabled(state.loading || installations.is_empty());
+            .disabled(state.loading.is_some() || installations.is_empty());
         let reload = Button::new("reload")
             .ghost()
             .small()
             .icon(IconName::RefreshCw)
-            .label("Reload")
-            .loading(state.loading)
-            .disabled(state.loading)
-            .tooltip("Rescan appinfo, libraries and Steam processes")
+            .label(self.strings.reload)
+            .loading(state.loading.is_some())
+            .disabled(state.loading.is_some())
+            .tooltip(self.shortcut_tip(ShortcutAction::Reload))
             .on_click(
                 cx.listener(|this, _, _, cx| this.reload(this.state.installation().cloned(), cx)),
             );
 
         let (status, color) = if state.steam_pids.is_empty() {
-            ("Steam Stopped".into(), p.stopped)
+            (self.strings.stopped.into(), p.stopped)
         } else {
             (
-                format!("Steam Running ({})", state.steam_pids.len()),
+                format!("{} ({})", self.strings.running, state.steam_pids.len()),
                 p.warning,
             )
         };
@@ -88,7 +97,7 @@ impl LibraryBrowser {
             .and_then(|s| s.summaries.iter().find(|p| p.active))
             .map_or(0, |s| s.enabled_app_count);
         let patch_color = if enabled > 0 { p.enabled } else { p.secondary };
-        let unavailable = state.loading || profiles.is_none();
+        let unavailable = state.loading.is_some() || profiles.is_none();
 
         h_flex()
             .h(px(44.))
@@ -124,8 +133,8 @@ impl LibraryBrowser {
                 Button::new("manage-profiles")
                     .small()
                     .ghost()
-                    .icon(IconName::Settings)
-                    .tooltip("Manage Profiles…")
+                    .icon(IconName::CircleUser)
+                    .tooltip(self.shortcut_tip(ShortcutAction::OpenProfiles))
                     .disabled(unavailable)
                     .on_click(cx.listener(|view, _, window, cx| view.open_profiles(window, cx))),
             )
@@ -141,7 +150,8 @@ impl LibraryBrowser {
                     .small()
                     .ghost()
                     .icon(IconName::Folder)
-                    .label("Backups")
+                    .label(self.strings.backups)
+                    .tooltip(self.shortcut_tip(ShortcutAction::OpenBackups))
                     .disabled(unavailable)
                     .on_click(cx.listener(|view, _, window, cx| view.open_backups(window, cx))),
             )
@@ -158,6 +168,7 @@ impl LibraryBrowser {
             .child(
                 h_flex()
                     .id("apply-changes")
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .when(!unavailable, |s| {
                         s.cursor_pointer().hover(move |s| s.bg(p.selected))
                     })
@@ -170,10 +181,15 @@ impl LibraryBrowser {
                     .bg(patch_color.opacity(0.1))
                     .text_color(patch_color)
                     .child(icon(IconName::Replace, patch_color, 14.))
-                    .child(format!(
-                        "Apply  ·  {enabled} {}",
-                        if enabled == 1 { "patch" } else { "patches" }
-                    )),
+                    .child(self.strings.apply_label(enabled)),
+            )
+            .child(
+                Button::new("settings")
+                    .small()
+                    .icon(IconName::Settings)
+                    .label(self.strings.settings)
+                    .tooltip(self.shortcut_tip(ShortcutAction::OpenSettings))
+                    .on_click(cx.listener(|view, _, window, cx| view.open_settings(window, cx))),
             )
     }
 }

@@ -20,9 +20,9 @@ use crate::{
 
 impl LibraryBrowser {
     pub(super) fn reset_button(&self, detail: &AppDetail, cx: &Context<Self>) -> Button {
-        button("reset-app", "Reset App Changes")
+        button("reset-app", self.strings.reset_app)
             .disabled(detail.patch.is_none())
-            .tooltip("Remove this app’s patch and note from the active profile")
+            .tooltip(self.strings.reset_app_hint)
             .on_click(cx.listener(|view, _, _, cx| {
                 if view.persist(cx, |patches, detail| {
                     drop_app_patch(patches, detail.appid);
@@ -35,27 +35,30 @@ impl LibraryBrowser {
             }))
     }
 
+    pub(in crate::views) fn save_metadata(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = &self.editors.metadata else {
+            return;
+        };
+        let s = self.strings;
+        let draft = form.draft(s, cx);
+        if self.persist(cx, |patches, detail| {
+            apply_metadata_draft(s, patches, detail, &draft).map(|_| ())
+        }) {
+            self.editors.metadata = None;
+        }
+    }
+
     fn metadata_toolbar(&self, detail: &AppDetail, cx: &Context<Self>) -> Div {
         h_flex()
             .flex_wrap()
             .gap(px(8.))
             .child(
-                button("save", "Save to Profile")
+                button("save", self.strings.save_profile)
                     .primary()
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        let Some(form) = &view.editors.metadata else {
-                            return;
-                        };
-                        let draft = form.draft(cx);
-                        if view.persist(cx, |patches, detail| {
-                            apply_metadata_draft(patches, detail, &draft).map(|_| ())
-                        }) {
-                            view.editors.metadata = None;
-                        }
-                    })),
+                    .on_click(cx.listener(|view, _, _, cx| view.save_metadata(cx))),
             )
             .child(
-                button("discard", "Discard Draft").on_click(cx.listener(|view, _, _, cx| {
+                button("discard", self.strings.discard).on_click(cx.listener(|view, _, _, cx| {
                     view.editors.metadata = None;
                     view.editors.feedback = None;
                     cx.notify();
@@ -66,9 +69,13 @@ impl LibraryBrowser {
                     .child(
                         button(
                             "enabled",
-                            if patch.enabled { "Enabled" } else { "Disabled" },
+                            if patch.enabled {
+                                self.strings.enabled
+                            } else {
+                                self.strings.disabled
+                            },
                         )
-                        .tooltip("Toggle this app’s patch in the active profile")
+                        .tooltip(self.strings.toggle_patch)
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.persist(cx, |patches, detail| {
                                 toggle_app_patch_enabled(patches, detail.appid);
@@ -86,7 +93,8 @@ impl LibraryBrowser {
             return div();
         };
         let mut original = MetadataDraft::original(&detail.metadata);
-        let references = metadata_fields(&detail.metadata, &detail.effective_metadata);
+        let references =
+            metadata_fields(&detail.metadata, &detail.effective_metadata, self.strings);
         let row = || {
             h_flex()
                 .gap(px(12.))
@@ -106,74 +114,69 @@ impl LibraryBrowser {
                 row()
                     .bg(p.panel)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(label().child("Field"))
-                    .child(reference().child("Steam value"))
-                    .child("Profile value"),
+                    .child(label().child(self.strings.field))
+                    .child(reference().child(self.strings.steam_value))
+                    .child(self.strings.profile_value),
             )
-            .children(
-                original
-                    .fields()
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, field)| {
-                        let input = &form.fields[index];
-                        let modified = input.value(cx) != *field.value;
-                        let path = field.path;
-                        let has_op = detail
-                            .patch
-                            .as_ref()
-                            .is_some_and(|app| app.ops.iter().any(|op| matches_path(op, &path)));
-                        let comparison = references.iter().find(|item| item.label == field.label);
-                        let steam = comparison.and_then(|item| item.original.as_deref());
-                        let differs =
-                            comparison.is_some_and(|item| item.original != item.effective);
-                        row()
-                            .border_t_1()
-                            .border_color(p.border)
-                            .when(modified || differs, |s| s.bg(p.accent.opacity(0.08)))
-                            .child(
-                                label()
-                                    .text_color(if modified || differs { p.blue } else { p.text })
-                                    .child(field.label),
-                            )
-                            .child(reference().child(display(steam)))
-                            .child(input.input(field.label, p))
-                            .child(
-                                button(("revert", index), "Revert")
-                                    .ghost()
-                                    .disabled(!modified && !has_op)
-                                    .tooltip(
-                                        "Restore the Steam value and remove this field’s operation",
-                                    )
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        if view.persist(cx, |patches, app| {
-                                            revert_metadata_field(patches, app.appid, &path);
-                                            Ok(())
-                                        }) && let (Some(form), Some(app)) = (
-                                            &mut view.editors.metadata,
-                                            &view.state.selected_detail,
-                                        ) {
-                                            form.refresh(app, Some(index), window, cx);
-                                        }
-                                    })),
-                            )
-                    }),
-            )
+            .children(original.fields(self.strings).into_iter().enumerate().map(
+                |(index, field)| {
+                    let input = &form.fields[index];
+                    let modified = input.value(cx) != *field.value;
+                    let path = field.path;
+                    let has_op = detail
+                        .patch
+                        .as_ref()
+                        .is_some_and(|app| app.ops.iter().any(|op| matches_path(op, &path)));
+                    let comparison = references.iter().find(|item| item.label == field.label);
+                    let steam = comparison.and_then(|item| item.original.as_deref());
+                    let differs = comparison.is_some_and(|item| item.original != item.effective);
+                    row()
+                        .border_t_1()
+                        .border_color(p.border)
+                        .when(modified || differs, |s| s.bg(p.accent.opacity(0.08)))
+                        .child(
+                            label()
+                                .text_color(if modified || differs { p.blue } else { p.text })
+                                .child(field.label),
+                        )
+                        .child(reference().child(display(steam)))
+                        .child(input.input(field.label, p))
+                        .child(
+                            button(("revert", index), self.strings.revert)
+                                .ghost()
+                                .disabled(!modified && !has_op)
+                                .tooltip(self.strings.revert_hint)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    if view.persist(cx, |patches, app| {
+                                        revert_metadata_field(patches, app.appid, &path);
+                                        Ok(())
+                                    }) && let (Some(form), Some(app)) =
+                                        (&mut view.editors.metadata, &view.state.selected_detail)
+                                    {
+                                        form.refresh(app, Some(index), view.strings, window, cx);
+                                    }
+                                })),
+                        )
+                },
+            ))
             .child(
                 row()
                     .border_t_1()
                     .border_color(p.border)
-                    .child(label().child("Patch Note"))
-                    .child(form.note.input("Patch Note", p)),
+                    .child(label().child(self.strings.patch_note))
+                    .child(form.note.input(self.strings.patch_note, p)),
             );
         v_flex()
             .gap(px(12.))
             .child(self.metadata_toolbar(detail, cx))
             .children(self.feedback())
             .when(detail.patch.as_ref().is_some_and(|app| !app.enabled), |s| {
-                s.child(div().text_color(p.warning).text_size(px(13.)).child(
-                    "Editing a disabled patch. Enable it to include these values in the diff.",
-                ))
+                s.child(
+                    div()
+                        .text_color(p.warning)
+                        .text_size(px(13.))
+                        .child(self.strings.disabled_hint),
+                )
             })
             .child(table)
     }

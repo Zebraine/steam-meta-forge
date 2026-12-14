@@ -1,5 +1,6 @@
 use std::{borrow::Cow, collections::HashSet};
 
+use crate::i18n::Strings;
 use smf_core::{
     AppDetail, AppMetadataView, LaunchEntry, PatchOp, PatchSet, PatchValue, VdfValue,
     apply_app_patch, extract_metadata,
@@ -79,7 +80,7 @@ impl MetadataDraft {
     }
 
     // Keep form order, labels and CLI-compatible patch paths together.
-    pub fn fields(&mut self) -> [MetadataField<'_>; 11] {
+    pub fn fields(&mut self, s: &Strings) -> [MetadataField<'_>; 11] {
         fn field<'a>(
             label: &'static str,
             section: &'static str,
@@ -94,38 +95,33 @@ impl MetadataDraft {
             }
         }
         [
-            field("Name", "common", "name", &mut self.name),
-            field("Sort As", "common", "sort_as", &mut self.sort_as),
-            field("Type", "common", "type", &mut self.app_type),
-            field("Developer", "extended", "developer", &mut self.developer),
-            field("Publisher", "extended", "publisher", &mut self.publisher),
-            field("OS", "common", "oslist", &mut self.oslist),
+            field(s.name, "common", "name", &mut self.name),
+            field(s.sort_as, "common", "sort_as", &mut self.sort_as),
+            field(s.kind, "common", "type", &mut self.app_type),
+            field(s.developer, "extended", "developer", &mut self.developer),
+            field(s.publisher, "extended", "publisher", &mut self.publisher),
+            field(s.os, "common", "oslist", &mut self.oslist),
             field(
-                "Controller Support",
+                s.controller,
                 "common",
                 "controller_support",
                 &mut self.controller_support,
             ),
             field(
-                "Release State",
+                s.release_state,
                 "common",
                 "ReleaseState",
                 &mut self.release_state,
             ),
+            field(s.install_dir, "config", "installdir", &mut self.installdir),
             field(
-                "Install Directory",
-                "config",
-                "installdir",
-                &mut self.installdir,
-            ),
-            field(
-                "Steam Release",
+                s.steam_release,
                 "common",
                 "steam_release_date",
                 &mut self.steam_release_date,
             ),
             field(
-                "Original Release",
+                s.original_release,
                 "common",
                 "original_release_date",
                 &mut self.original_release_date,
@@ -167,23 +163,32 @@ pub fn drop_app_patch(patches: &mut PatchSet, appid: u32) {
 }
 
 pub fn apply_metadata_draft(
+    s: &Strings,
     patches: &mut PatchSet,
     detail: &AppDetail,
     draft: &MetadataDraft,
 ) -> Result<bool, String> {
     let mut input = draft.clone();
     // Validate the entire form before mutating any operation. Normalize equivalent timestamps.
-    for field in input.fields() {
+    for field in input.fields(s) {
         if field.date && !field.value.is_empty() {
             let seconds = field.value.parse::<i32>().map_err(|_| {
-                format!(
-                    "{} must be a signed 32-bit Unix timestamp or blank.",
-                    field.label
-                )
+                if s.zh() {
+                    format!("{}须为 32 位有符号 Unix 时间戳或留空。", field.label)
+                } else {
+                    format!(
+                        "{} must be a signed 32-bit Unix timestamp or blank.",
+                        field.label
+                    )
+                }
             })?;
             *field.value = seconds.to_string();
         } else if field.value.contains('\0') {
-            return Err(format!("{} cannot contain NUL.", field.label));
+            return Err(if s.zh() {
+                format!("{}不能包含空字符。", field.label)
+            } else {
+                format!("{} cannot contain NUL.", field.label)
+            });
         }
     }
     let id = detail.appid;
@@ -191,10 +196,10 @@ pub fn apply_metadata_draft(
     let mut original = MetadataDraft::original(&detail.metadata);
     let mut saved = MetadataDraft::from_detail(detail);
     for ((field, base), current) in input
-        .fields()
+        .fields(s)
         .into_iter()
-        .zip(original.fields())
-        .zip(saved.fields())
+        .zip(original.fields(s))
+        .zip(saved.fields(s))
     {
         let path = field.path;
         if field.value == base.value {
@@ -240,28 +245,33 @@ pub fn next_launch_id(entries: &[LaunchEntry]) -> String {
 }
 
 pub fn upsert_launch_entry(
+    s: &Strings,
     entries: &mut Vec<LaunchEntry>,
     index: Option<usize>,
     mut updated: LaunchEntry,
 ) -> Result<(), String> {
     if updated.id.trim().is_empty() || updated.executable.trim().is_empty() {
-        return Err("ID and Executable are required.".into());
+        return Err(s.launch_required.into());
     }
     if launch_values(&updated)
         .iter()
         .any(|text| text.contains('\0'))
     {
-        return Err("Launch fields cannot contain NUL.".into());
+        return Err(s.launch_nul.into());
     }
     if entries
         .iter()
         .enumerate()
         .any(|(i, entry)| Some(i) != index && entry.id == updated.id)
     {
-        return Err(format!("Launch ID {} is already in use.", updated.id));
+        return Err(if s.zh() {
+            format!("启动 ID {} 已被使用。", updated.id)
+        } else {
+            format!("Launch ID {} is already in use.", updated.id)
+        });
     }
     if let Some(i) = index {
-        let entry = entries.get_mut(i).ok_or("Launch entry no longer exists.")?;
+        let entry = entries.get_mut(i).ok_or(s.launch_gone)?;
         updated.extra_fields = std::mem::take(&mut entry.extra_fields);
         *entry = updated;
     } else {
@@ -269,19 +279,6 @@ pub fn upsert_launch_entry(
     }
     Ok(())
 }
-
-pub const LAUNCH_LABELS: [&str; 10] = [
-    "ID",
-    "Executable",
-    "Arguments",
-    "Working Directory",
-    "Description",
-    "Type",
-    "OS",
-    "Arch",
-    "BetaKey",
-    "OwnsDLC",
-];
 
 pub fn launch_values(entry: &LaunchEntry) -> [&str; 10] {
     [
@@ -385,22 +382,32 @@ impl RawValueType {
     }
 }
 
-pub fn parse_vdf_path(input: &str) -> Result<Vec<String>, String> {
+pub fn parse_vdf_path(s: &Strings, input: &str) -> Result<Vec<String>, String> {
     let path: Vec<String> = input.split('/').map(str::to_owned).collect();
     if path.iter().any(|p| p.trim().is_empty() || p.contains('\0')) {
-        return Err("Use a slash-separated path without blank segments or NUL.".into());
+        return Err(s.path_invalid.into());
     }
     if path.len() > MAX_DEPTH + 1 {
-        return Err(format!("Paths are limited to {} segments.", MAX_DEPTH + 1));
+        return Err(if s.zh() {
+            format!("路径最多可有 {} 段。", MAX_DEPTH + 1)
+        } else {
+            format!("Paths are limited to {} segments.", MAX_DEPTH + 1)
+        });
     }
     Ok(path)
 }
 
-pub fn parse_patch_value(kind: RawValueType, raw: &str) -> Result<PatchValue, String> {
-    let invalid = || format!("Enter a valid {kind:?} value.");
+pub fn parse_patch_value(s: &Strings, kind: RawValueType, raw: &str) -> Result<PatchValue, String> {
+    let invalid = || {
+        if s.zh() {
+            format!("请填写有效的 {kind:?} 数值。")
+        } else {
+            format!("Enter a valid {kind:?} value.")
+        }
+    };
     Ok(match kind {
         RawValueType::String if raw.contains('\0') => {
-            return Err("Strings cannot contain NUL.".into());
+            return Err(s.string_nul.into());
         }
         RawValueType::String => PatchValue::String(raw.into()),
         RawValueType::Int32 => PatchValue::Int32(raw.parse().map_err(|_| invalid())?),
@@ -408,7 +415,7 @@ pub fn parse_patch_value(kind: RawValueType, raw: &str) -> Result<PatchValue, St
             raw.parse::<f32>()
                 .ok()
                 .filter(|n| n.is_finite())
-                .ok_or("Enter a finite Float32 value.")?,
+                .ok_or(s.float_invalid)?,
         ),
         RawValueType::Uint64 => PatchValue::Uint64(raw.parse().map_err(|_| invalid())?),
         RawValueType::Pointer => PatchValue::Pointer(raw.parse().map_err(|_| invalid())?),
@@ -416,14 +423,15 @@ pub fn parse_patch_value(kind: RawValueType, raw: &str) -> Result<PatchValue, St
 }
 
 pub fn edit_raw_field(
+    s: &Strings,
     patches: &mut PatchSet,
     appid: u32,
     path: &str,
     value: Option<(RawValueType, &str)>,
 ) -> Result<(), String> {
-    let path = parse_vdf_path(path)?;
+    let path = parse_vdf_path(s, path)?;
     if let Some((kind, raw)) = value {
-        patches.set_field(appid, path, parse_patch_value(kind, raw)?);
+        patches.set_field(appid, path, parse_patch_value(s, kind, raw)?);
     } else {
         patches.remove_field(appid, path);
     }

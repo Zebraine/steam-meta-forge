@@ -11,9 +11,8 @@ use smf_core::{AppDetail, LaunchEntry, PatchOp};
 
 use crate::{
     editor::{
-        LAUNCH_LABELS, editable_metadata, launch_from_values, launch_values, move_launch_entry,
-        next_launch_id, remove_launch_entry, revert_launch_entries, save_launch_entries,
-        upsert_launch_entry,
+        editable_metadata, launch_from_values, launch_values, move_launch_entry, next_launch_id,
+        remove_launch_entry, revert_launch_entries, save_launch_entries, upsert_launch_entry,
     },
     views::{
         LibraryBrowser,
@@ -65,57 +64,58 @@ impl LibraryBrowser {
         }
     }
 
+    pub(in crate::views) fn save_launch(&mut self, cx: &mut Context<Self>) {
+        let Some(form) = &self.editors.launch else {
+            return;
+        };
+        let index = form.index;
+        let entry = launch_from_values(&form.original, form.fields.each_ref().map(|f| f.value(cx)));
+        let s = self.strings;
+        self.update_launch(cx, |entries| upsert_launch_entry(s, entries, index, entry));
+    }
+
     fn launch_form(&self, form: &LaunchForm, cx: &Context<Self>) -> Div {
         let p = self.palette;
         v_flex()
             .gap(px(12.))
             .p(px(14.))
-            .children((0..LAUNCH_LABELS.len()).step_by(2).map(|index| {
-                h_flex().gap(px(12.)).children((index..index + 2).map(|i| {
-                    let label = match i {
-                        0 => "ID *",
-                        1 => "Executable *",
-                        _ => LAUNCH_LABELS[i],
-                    };
-                    form.fields[i].labeled(label, p)
-                }))
-            }))
+            .children(
+                (0..self.strings.launch_labels().len())
+                    .step_by(2)
+                    .map(|index| {
+                        h_flex().gap(px(12.)).children((index..index + 2).map(|i| {
+                            let label = match i {
+                                0 => self.strings.id_required,
+                                1 => self.strings.executable_required,
+                                _ => self.strings.launch_labels()[i],
+                            };
+                            form.fields[i].labeled(label, p)
+                        }))
+                    }),
+            )
             .child(
                 h_flex()
                     .gap(px(8.))
                     .child(
-                        button("save-launch", "Save Entry")
+                        button("save-launch", self.strings.save_entry)
                             .primary()
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                let Some(form) = &view.editors.launch else {
-                                    return;
-                                };
-                                let index = form.index;
-                                let entry = launch_from_values(
-                                    &form.original,
-                                    form.fields.each_ref().map(|f| f.value(cx)),
-                                );
-                                view.update_launch(cx, |entries| {
-                                    upsert_launch_entry(entries, index, entry)
-                                });
-                            })),
+                            .on_click(cx.listener(|view, _, _, cx| view.save_launch(cx))),
                     )
-                    .child(button("cancel-launch", "Cancel").on_click(cx.listener(
-                        |view, _, _, cx| {
-                            view.editors.launch = None;
-                            view.editors.feedback = None;
-                            cx.notify();
-                        },
-                    )))
+                    .child(
+                        button("cancel-launch", self.strings.cancel).on_click(cx.listener(
+                            |view, _, _, cx| {
+                                view.editors.launch = None;
+                                view.editors.feedback = None;
+                                cx.notify();
+                            },
+                        )),
+                    )
                     .child(div().flex_1())
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(p.secondary)
-                            .child(format!(
-                                "{} extra fields preserved",
-                                form.original.extra_fields.len()
-                            )),
+                            .child(self.strings.preserved(form.original.extra_fields.len())),
                     ),
             )
             .children(self.feedback())
@@ -134,7 +134,7 @@ impl LibraryBrowser {
         let toolbar = h_flex()
             .gap(px(8.))
             .child(
-                button("add-launch", "+ Add Launch Entry")
+                button("add-launch", self.strings.add_launch)
                     .primary()
                     .disabled(form.is_some())
                     .on_click(
@@ -142,7 +142,7 @@ impl LibraryBrowser {
                     ),
             )
             .child(
-                button("revert-launch", "Revert Launch Menu")
+                button("revert-launch", self.strings.revert_launch)
                     .disabled(!has_patch || form.is_some())
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.persist(cx, |patches, detail| {
@@ -175,16 +175,12 @@ impl LibraryBrowser {
             .when_some(form.filter(|f| f.index.is_none()), |s, f| {
                 s.child(
                     card()
-                        .child(header().child("New launch entry"))
+                        .child(header().child(self.strings.new_launch))
                         .child(self.launch_form(f, cx)),
                 )
             })
             .when(entries.is_empty() && form.is_none(), |s| {
-                s.child(
-                    div()
-                        .text_color(p.secondary)
-                        .child("This app has no launch entries."),
-                )
+                s.child(div().text_color(p.secondary).child(self.strings.no_launch))
             })
             .children(entries.iter().enumerate().map(|(index, entry)| {
                 let editing = form.filter(|f| f.index == Some(index));
@@ -193,12 +189,16 @@ impl LibraryBrowser {
                         .small()
                         .ghost()
                         .icon(name)
-                        .tooltip(if delta < 0 { "Move up" } else { "Move down" })
+                        .tooltip(if delta < 0 {
+                            self.strings.move_up
+                        } else {
+                            self.strings.move_down
+                        })
                         .disabled(boundary || form.is_some())
                         .on_click(cx.listener(move |view, _, _, cx| {
+                            let message = view.strings.cannot_move;
                             view.update_launch(cx, |entries| {
-                                move_launch_entry(entries, index, delta)
-                                    .ok_or("Cannot move this entry.")?;
+                                move_launch_entry(entries, index, delta).ok_or(message)?;
                                 Ok(())
                             });
                         }))
@@ -210,7 +210,7 @@ impl LibraryBrowser {
                             .min_w_0()
                             .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("Launch ID  ·  {}", entry.id)),
+                            .child(format!("{}  ·  {}", self.strings.launch_id, entry.id)),
                     )
                     .child(arrow("up", IconName::ArrowUp, -1, index == 0))
                     .child(arrow(
@@ -223,9 +223,9 @@ impl LibraryBrowser {
                         button(
                             ("edit", index),
                             if editing.is_some() {
-                                "Collapse"
+                                self.strings.collapse
                             } else {
-                                "Edit"
+                                self.strings.edit
                             },
                         )
                         .disabled(form.is_some() && editing.is_none())
@@ -234,7 +234,7 @@ impl LibraryBrowser {
                         )),
                     )
                     .child(
-                        button(("delete", index), "Delete")
+                        button(("delete", index), self.strings.delete)
                             .ghost()
                             .disabled(form.is_some())
                             .on_click(cx.listener(move |view, _, _, cx| {
@@ -247,20 +247,29 @@ impl LibraryBrowser {
                 let body = if let Some(form) = editing {
                     self.launch_form(form, cx)
                 } else {
-                    let fields = LAUNCH_LABELS.into_iter().zip(launch_values(entry)).skip(1);
+                    let fields = self
+                        .strings
+                        .launch_labels()
+                        .into_iter()
+                        .zip(launch_values(entry))
+                        .skip(1);
                     v_flex()
                         .px(px(16.))
                         .py(px(8.))
                         .children(
                             fields
                                 .filter(|(label, value)| {
-                                    *label == "Executable" || !value.is_empty()
+                                    *label == self.strings.executable || !value.is_empty()
                                 })
                                 .map(|(label, value)| self.field(label, Some(value))),
                         )
                         .child(self.field(
-                            "Extra fields",
-                            Some(&format!("{} preserved", entry.extra_fields.len())),
+                            self.strings.extra_fields,
+                            Some(&format!(
+                                "{} · {}",
+                                entry.extra_fields.len(),
+                                self.strings.retained
+                            )),
                         ))
                 };
                 card().child(head).child(body)
