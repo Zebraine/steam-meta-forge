@@ -1,0 +1,71 @@
+use std::{
+    io::{self, Write},
+    path::PathBuf,
+};
+
+use smf_core::CoreError;
+use thiserror::Error;
+
+mod catalog;
+mod changes;
+mod cli;
+mod output;
+mod patch;
+mod paths;
+
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
+#[cfg(test)]
+mod tests;
+
+pub use cli::Cli;
+use cli::Command;
+use output::Output;
+
+#[derive(Debug, Error)]
+pub enum CliError {
+    #[error(transparent)]
+    Core(#[from] CoreError),
+    #[error(transparent)]
+    Vdf(#[from] smf_vdf::VdfError),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    #[error("{}: {source}", path.display())]
+    AtPath { path: PathBuf, source: CoreError },
+    #[error("app {0} not found in the local cache")]
+    MissingApp(u32),
+    #[error("no patch configured for app {0}")]
+    MissingPatch(u32),
+    #[error("{0}")]
+    Invalid(String),
+}
+
+pub fn run(args: Cli) -> Result<(), CliError> {
+    let mut stdout = io::BufWriter::new(io::stdout().lock());
+    run_to(args, &mut stdout)?;
+    Ok(stdout.flush()?)
+}
+
+fn run_to(args: Cli, writer: &mut dyn Write) -> Result<(), CliError> {
+    let paths = &args.paths;
+    let out = Output {
+        writer,
+        json: args.json,
+    };
+    match args.command {
+        Command::Doctor => catalog::doctor(paths, out),
+        Command::List(filters) => catalog::list(paths, filters, out),
+        Command::Inspect {
+            appid,
+            with_patch,
+            raw,
+        } => catalog::inspect(paths, appid, with_patch, raw, out),
+        Command::Patch(command) => patch::run(paths, command, out),
+        Command::Diff => changes::diff(paths, out),
+        Command::Apply(options) => changes::apply(paths, options, out),
+        Command::Backup(command) => changes::backup(paths, command, out),
+    }
+}
