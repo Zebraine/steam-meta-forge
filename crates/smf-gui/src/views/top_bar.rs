@@ -4,6 +4,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         h_flex,
     },
+    prelude::FluentBuilder,
     *,
 };
 
@@ -11,7 +12,7 @@ use super::{LibraryBrowser, dot, icon};
 use crate::TITLE;
 
 impl LibraryBrowser {
-    pub(super) fn top_bar(&self, cx: &Context<Self>) -> Div {
+    pub(super) fn top_bar(&self, compact: bool, cx: &Context<Self>) -> Div {
         let p = self.palette;
         let state = &self.state;
         let profiles = state.library.as_ref().map(|l| &l.profiles);
@@ -32,7 +33,7 @@ impl LibraryBrowser {
             .ghost()
             .small()
             .icon(IconName::CircleUser)
-            .w(px(182.))
+            .w(px(if compact { 146. } else { 182. }))
             .label(format!("Profile: {profile_name}"))
             .tooltip(profiles.map_or_else(
                 || "No profile loaded".into(),
@@ -56,7 +57,7 @@ impl LibraryBrowser {
             .ghost()
             .small()
             .icon(IconName::HardDrive)
-            .w(px(135.))
+            .w(px(if compact { 114. } else { 135. }))
             .label(install.map_or_else(|| "Steam".into(), |item| format!("{:?}", item.kind)))
             .tooltip(install.map_or_else(
                 || "Select a Steam installation".into(),
@@ -87,6 +88,7 @@ impl LibraryBrowser {
             .and_then(|s| s.summaries.iter().find(|p| p.active))
             .map_or(0, |s| s.enabled_app_count);
         let patch_color = if enabled > 0 { p.enabled } else { p.secondary };
+        let unavailable = state.loading || profiles.is_none();
 
         h_flex()
             .h(px(44.))
@@ -98,24 +100,35 @@ impl LibraryBrowser {
             .border_color(p.border)
             .whitespace_nowrap()
             .child(icon(IconName::GalleryVerticalEnd, p.blue, 20.))
-            .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(16.))
-                    .child(TITLE),
-            )
-            .child(
-                div()
-                    .px(px(5.))
-                    .py(px(1.))
-                    .rounded(px(3.))
-                    .text_size(px(11.))
-                    .bg(p.accent.opacity(0.16))
-                    .text_color(p.blue)
-                    .child("v42"),
-            )
+            .when(!compact, |bar| {
+                bar.child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(16.))
+                        .child(TITLE),
+                )
+                .child(
+                    div()
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(3.))
+                        .text_size(px(11.))
+                        .bg(p.accent.opacity(0.16))
+                        .text_color(p.blue)
+                        .child("v42"),
+                )
+            })
             .child(div().flex_1())
             .child(Self::menu(profile, profile_items, Self::switch_profile, cx))
+            .child(
+                Button::new("manage-profiles")
+                    .small()
+                    .ghost()
+                    .icon(IconName::Settings)
+                    .tooltip("Manage Profiles…")
+                    .disabled(unavailable)
+                    .on_click(cx.listener(|view, _, window, cx| view.open_profiles(window, cx))),
+            )
             .child(Self::menu(
                 client,
                 installations,
@@ -123,6 +136,15 @@ impl LibraryBrowser {
                 cx,
             ))
             .child(reload)
+            .child(
+                Button::new("backups")
+                    .small()
+                    .ghost()
+                    .icon(IconName::Folder)
+                    .label("Backups")
+                    .disabled(unavailable)
+                    .on_click(cx.listener(|view, _, window, cx| view.open_backups(window, cx))),
+            )
             .child(div().w(px(1.)).h(px(20.)).bg(p.border))
             .child(
                 h_flex()
@@ -135,6 +157,11 @@ impl LibraryBrowser {
             )
             .child(
                 h_flex()
+                    .id("apply-changes")
+                    .when(!unavailable, |s| {
+                        s.cursor_pointer().hover(move |s| s.bg(p.selected))
+                    })
+                    .on_click(cx.listener(|view, _, window, cx| view.open_apply(window, cx)))
                     .gap(px(6.))
                     .rounded(px(4.))
                     .px(px(9.))
@@ -144,7 +171,7 @@ impl LibraryBrowser {
                     .text_color(patch_color)
                     .child(icon(IconName::Replace, patch_color, 14.))
                     .child(format!(
-                        "{enabled} {}",
+                        "Apply  ·  {enabled} {}",
                         if enabled == 1 { "patch" } else { "patches" }
                     )),
             )

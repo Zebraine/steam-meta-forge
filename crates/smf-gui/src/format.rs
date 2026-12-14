@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use crate::editor::RawValueType;
 use smf_core::{AppDetail, AppMetadataView, CatalogSort, VdfMap, VdfValue};
 
 pub const SORTS: [(CatalogSort, &str); 4] = [
@@ -8,6 +9,30 @@ pub const SORTS: [(CatalogSort, &str); 4] = [
     (CatalogSort::InstalledFirst, "Installed"),
     (CatalogSort::ModifiedFirst, "Modified"),
 ];
+
+pub fn count(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
+}
+
+pub fn app_ids(ids: &[u32]) -> String {
+    if ids.is_empty() {
+        "None".into()
+    } else {
+        ids.iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+pub fn shard_names(shards: &[u8]) -> String {
+    shards
+        .iter()
+        .copied()
+        .map(smf_vdf::shard_filename)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 pub fn install_status(detail: &AppDetail) -> String {
     match (detail.installed, detail.size_on_disk) {
@@ -102,6 +127,9 @@ pub fn metadata_fields(before: &AppMetadataView, after: &AppMetadataView) -> Vec
 
 pub struct VdfLine {
     pub depth: usize,
+    pub path: Vec<String>,
+    pub input: Option<(RawValueType, String)>,
+    pub addressable: bool,
     pub key: String,
     pub kind: &'static str,
     pub value: String,
@@ -133,22 +161,38 @@ fn vdf_value(value: &VdfValue) -> (&'static str, String) {
 }
 
 pub fn vdf_tree(map: &VdfMap) -> VdfTree {
-    fn collect(map: &VdfMap, depth: usize, lines: &mut Vec<VdfLine>) {
+    fn collect(
+        map: &VdfMap,
+        path: &mut Vec<String>,
+        parent_addressable: bool,
+        lines: &mut Vec<VdfLine>,
+    ) {
+        let mut seen = BTreeSet::new();
         for (key, value) in map.entries() {
+            // Core path lookup addresses the first occurrence, never a later duplicate.
+            let addressable = parent_addressable
+                && seen.insert(key)
+                && !key.contains('/')
+                && !key.trim().is_empty();
+            path.push(key.clone());
             let (kind, text) = vdf_value(value);
             lines.push(VdfLine {
-                depth,
+                depth: path.len() - 1,
+                path: path.clone(),
+                input: RawValueType::for_leaf(value),
+                addressable,
                 key: key.escape_debug().to_string(),
                 kind,
                 value: text,
             });
             if let VdfValue::Map(children) = value {
-                collect(children, depth + 1, lines);
+                collect(children, path, addressable, lines);
             }
+            path.pop();
         }
     }
     let mut lines = Vec::new();
-    collect(map, 0, &mut lines);
+    collect(map, &mut Vec::new(), true, &mut lines);
     // UniformList measures a single row for horizontal scrolling.
     let widest = lines
         .iter()
@@ -207,6 +251,13 @@ mod tests {
             [0, 1, 0, 0, 0]
         );
         assert_eq!(lines[0].key, lines[2].key);
+        assert_eq!(lines[1].path, ["A", "B"]);
+        assert!(lines[1].addressable);
+        assert_eq!(
+            lines[1].input,
+            Some((RawValueType::String, "line one\nline two".into()))
+        );
+        assert!(!lines[2].addressable);
         assert_eq!(lines[0].kind, "Map");
         assert_eq!(lines[1].value, "\"line one\\nline two\"");
         assert_eq!(lines[2].kind, "Int32");

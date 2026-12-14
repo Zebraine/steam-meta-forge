@@ -1,20 +1,13 @@
-use std::ops::Range;
-
 use gpui_kit::{
-    component::{
-        ActiveTheme, IconName, h_flex,
-        scroll::{ScrollableElement, ScrollbarAxis},
-        tooltip::Tooltip,
-        v_flex,
-    },
+    component::{ActiveTheme, IconName, button::ButtonVariants, h_flex, tooltip::Tooltip, v_flex},
     prelude::FluentBuilder,
     *,
 };
-use smf_core::{AppArtwork, AppDetail, LaunchEntry};
+use smf_core::{AppArtwork, AppDetail, FieldChange};
 
 use super::Notice;
 use crate::{
-    format::{date, diff_value, display, metadata_fields},
+    format::{date, diff_value, display},
     views::{LibraryBrowser, dot, icon},
 };
 
@@ -40,7 +33,7 @@ impl LibraryBrowser {
             )
     }
 
-    fn field(&self, label: &str, text: Option<&str>) -> Div {
+    pub(super) fn field(&self, label: &str, text: Option<&str>) -> Div {
         let p = self.palette;
         h_flex()
             .items_start()
@@ -199,166 +192,36 @@ impl LibraryBrowser {
         )
     }
 
-    pub(super) fn metadata(&self, detail: &AppDetail) -> Div {
-        let p = self.palette;
-        let fields = metadata_fields(&detail.metadata, &detail.effective_metadata);
-        let row = || {
-            h_flex()
-                .items_start()
-                .gap(px(14.))
-                .px(px(14.))
-                .py(px(9.))
-                .text_size(px(13.))
-        };
-        let key = || div().w(px(144.)).flex_shrink_0();
-        let cell = || div().flex_1().min_w_0();
-        v_flex()
-            .rounded(px(5.))
-            .bg(p.card)
-            .overflow_hidden()
-            .border_1()
-            .border_color(p.border)
-            .child(
-                row()
-                    .bg(p.panel)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(key().child("Field"))
-                    .child(cell().child("Original"))
-                    .child(cell().child("Effective")),
-            )
-            .children(fields.into_iter().map(|field| {
-                let changed = field.original != field.effective;
-                row()
-                    .border_t_1()
-                    .border_color(p.border)
-                    .when(changed, |row| row.bg(p.accent.opacity(0.09)))
-                    .child(
-                        key()
-                            .text_color(if changed { p.blue } else { p.secondary })
-                            .child(field.label),
-                    )
-                    .child(
-                        cell()
-                            .text_color(p.secondary)
-                            .child(display(field.original.as_deref())),
-                    )
-                    .child(
-                        cell()
-                            .when(changed, |s| {
-                                s.text_color(p.blue).font_weight(FontWeight::SEMIBOLD)
-                            })
-                            .child(display(field.effective.as_deref())),
-                    )
-            }))
-    }
-
-    pub(super) fn launch_menu(&self, detail: &AppDetail) -> Div {
-        let entries = &detail.effective_metadata.launch_entries;
-        if entries.is_empty() {
-            return self.notice(
-                "No launch entries",
-                "This app has no launch configuration.",
-                Notice::Empty,
-            );
-        }
-        v_flex()
-            .gap(px(14.))
-            .children(entries.iter().map(|entry| self.launch_card(entry)))
-    }
-
-    fn launch_card(&self, entry: &LaunchEntry) -> Div {
-        let extras = match entry.extra_fields.len() {
-            0 => "None".to_owned(),
-            n => format!("{n} preserved · see Raw VDF"),
-        };
-        let fields = [
-            ("Executable", Some(entry.executable.as_str())),
-            ("Arguments", entry.arguments.as_deref()),
-            ("Working Directory", entry.workingdir.as_deref()),
-            ("Description", entry.description.as_deref()),
-            ("Type", entry.launch_type.as_deref()),
-            ("OS", entry.oslist.as_deref()),
-            ("Arch", entry.osarch.as_deref()),
-            ("BetaKey", entry.betakey.as_deref()),
-            ("OwnsDLC", entry.ownsdlc.as_deref()),
-            ("Extra fields", Some(extras.as_str())),
-        ];
-        self.card(
-            IconName::SquareTerminal,
-            format!("Launch ID  ·  {}", entry.id),
-        )
-        .child(
-            v_flex().px(px(16.)).py(px(8.)).children(
-                fields
-                    .into_iter()
-                    .map(|(label, value)| self.field(label, value)),
-            ),
-        )
-    }
-
-    pub(super) fn raw_vdf(&self, cx: &Context<Self>) -> Div {
-        let p = self.palette;
-        let Some(tree) = &self.raw_tree else {
-            return div();
-        };
-        let rows = uniform_list(
-            "raw-vdf",
-            tree.lines.len(),
-            cx.processor(move |view, range: Range<usize>, _, _| {
-                let Some(tree) = &view.raw_tree else {
-                    return Vec::new();
-                };
-                range
-                    .map(|index| {
-                        let line = &tree.lines[index];
-                        h_flex()
-                            .h(px(24.))
-                            .whitespace_nowrap()
-                            .gap(px(12.))
-                            .pr(px(32.))
-                            .pl(px(18. + line.depth as f32 * 16.))
-                            .child(div().flex_shrink_0().child(line.key.clone()))
-                            .child(div().flex_shrink_0().text_color(p.blue).child(line.kind))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_color(if line.kind == "Map" {
-                                        p.secondary
-                                    } else {
-                                        p.warning
-                                    })
-                                    .child(line.value.clone()),
-                            )
-                    })
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .size_full()
-        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-        .with_width_from_item(tree.widest)
-        .track_scroll(&self.raw_scroll);
-        div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .bg(p.input)
-            .py(px(10.))
-            .overflow_hidden()
-            .font_family(cx.theme().mono_font_family.clone())
-            .text_size(px(13.))
-            .child(rows)
-            .scrollbar(&self.raw_scroll, ScrollbarAxis::Both)
-    }
-
     pub(super) fn pending_diff(&self, detail: &AppDetail, cx: &Context<Self>) -> Div {
-        let p = self.palette;
+        let toolbar = h_flex()
+            .gap(px(8.))
+            .child(self.reset_button(detail, cx))
+            .child(
+                crate::views::forms::button("review", "Review & Apply All…")
+                    .primary()
+                    .on_click(cx.listener(|view, _, window, cx| view.open_apply(window, cx))),
+            );
+        let body = v_flex()
+            .gap(px(14.))
+            .child(toolbar)
+            .children(self.feedback());
         if detail.pending_changes.is_empty() {
-            return self.notice(
+            return body.child(self.notice(
                 "No pending changes",
                 "The effective values match the local Steam cache.",
                 Notice::Empty,
-            );
+            ));
         }
+        body.children(
+            detail
+                .pending_changes
+                .iter()
+                .map(|item| self.change_card(item, cx)),
+        )
+    }
+
+    pub(in crate::views) fn change_card(&self, item: &FieldChange, cx: &Context<Self>) -> Div {
+        let p = self.palette;
         let change = |prefix: &str, text: String, color: Hsla| {
             h_flex()
                 .items_start()
@@ -371,17 +234,13 @@ impl LibraryBrowser {
                 .child(div().text_color(color).child(prefix.to_owned()))
                 .child(div().flex_1().min_w_0().child(text))
         };
-        v_flex()
-            .gap(px(14.))
-            .children(detail.pending_changes.iter().map(|item| {
-                let path = if item.path.is_empty() {
-                    "Root".into()
-                } else {
-                    item.path.join(" / ")
-                };
-                self.card(IconName::Replace, path)
-                    .child(change("-", diff_value(item.before.as_ref()), p.error))
-                    .child(change("+", diff_value(item.after.as_ref()), p.enabled))
-            }))
+        let path = if item.path.is_empty() {
+            "Root".into()
+        } else {
+            item.path.join(" / ")
+        };
+        self.card(IconName::Replace, path)
+            .child(change("-", diff_value(item.before.as_ref()), p.error))
+            .child(change("+", diff_value(item.after.as_ref()), p.enabled))
     }
 }

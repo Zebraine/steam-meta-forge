@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use smf_core::{
     AppCatalog, AppCatalogEntry, AppDetail, CatalogFilter, CatalogSort, PatchSet, ProfileSummary,
-    SmfWorkspace, SteamInstallation,
+    SmfWorkspace, SteamInstallation, apply_app_patch, diff_vdf, extract_metadata,
+    resolve_app_artwork,
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -78,6 +79,65 @@ impl Default for GuiState {
 }
 
 impl GuiState {
+    /// Prepare the preview before publishing a new profile. A rejected VDF path or
+    /// failed atomic save must leave both the visible snapshot and draft intact.
+    pub fn mutate_active_profile(
+        &mut self,
+        edit: impl FnOnce(&mut PatchSet, &AppDetail) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        if self.loading {
+            return Err("Wait for the library to finish loading.".into());
+        }
+        let library = self.library.as_mut().ok_or("No active library.")?;
+        let detail = self.selected_detail.as_mut().ok_or("No app selected.")?;
+        let profiles = &mut library.profiles;
+        let mut updated = (*profiles.patches).clone();
+        edit(&mut updated, detail)?;
+        if updated == *profiles.patches {
+            return Ok(false);
+        }
+
+        let patch = updated.apps.get(&detail.appid);
+        let mut effective = detail.raw_vdf.clone();
+        if let Some(patch) = patch {
+            apply_app_patch(&mut effective, patch).map_err(|e| e.to_string())?;
+        }
+        let workspace = &library.workspace;
+        let store = &workspace.profiles;
+        let id = &profiles.active_profile_id;
+        if store.active_profile_id().map_err(|e| e.to_string())? != *id
+            || store.load_profile(id).map_err(|e| e.to_string())? != *profiles.patches
+        {
+            return Err("Profile changed on disk. Reload before saving.".into());
+        }
+        store
+            .save_profile(id, &updated)
+            .map_err(|e| format!("Could not save profile {id}. {e}"))?;
+
+        detail.patch = patch.cloned();
+        detail.pending_changes = diff_vdf(&detail.raw_vdf, &effective);
+        detail.effective_metadata = extract_metadata(detail.appid, &effective);
+        detail.artwork = resolve_app_artwork(
+            &workspace.installation.librarycache_dir,
+            detail.appid,
+            &effective,
+            &workspace
+                .preferred_languages
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+        );
+        detail.effective_vdf = effective;
+        if let Some(summary) = profiles.summaries.iter_mut().find(|s| &s.id == id) {
+            summary.app_count = updated.apps.len();
+            summary.enabled_app_count = updated.apps.values().filter(|p| p.enabled).count();
+        }
+        library.catalog.refresh_patch_states(&updated);
+        profiles.patches = Arc::new(updated);
+        self.refilter(false);
+        Ok(true)
+    }
+
     pub fn start_loading(&mut self, message: &str) {
         self.loading = true;
         self.status_message = Some(message.into());

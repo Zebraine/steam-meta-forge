@@ -1,8 +1,10 @@
+mod editor;
 mod format;
 mod loader;
 mod state;
 mod theme;
 mod views;
+mod workflow;
 
 use clap::Parser;
 use gpui_kit::{

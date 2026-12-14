@@ -1,4 +1,6 @@
 mod detail;
+mod forms;
+mod modals;
 mod sidebar;
 mod top_bar;
 
@@ -36,6 +38,8 @@ pub struct LibraryBrowser {
     detail_scroll: ScrollHandle,
     raw_scroll: UniformListScrollHandle,
     raw_tree: Option<VdfTree>,
+    editors: forms::Editors,
+    modal: Option<modals::Modal>,
     // GPUI's global cache otherwise keeps every decoded full-size hero until exit.
     artwork_cache: Entity<RetainAllImageCache>,
     icon_cache: Entity<RetainAllImageCache>,
@@ -66,6 +70,9 @@ impl LibraryBrowser {
                 if view
                     .update(cx, |view, cx| {
                         if view.state.steam_pids != pids {
+                            if let Some(modal) = &mut view.modal {
+                                modal.force = false;
+                            }
                             view.state.steam_pids = pids;
                             cx.notify();
                         }
@@ -89,6 +96,8 @@ impl LibraryBrowser {
             detail_scroll: ScrollHandle::new(),
             raw_scroll: UniformListScrollHandle::new(),
             raw_tree: None,
+            editors: forms::Editors::default(),
+            modal: None,
             artwork_cache: RetainAllImageCache::new(cx),
             icon_cache: RetainAllImageCache::new(cx),
         };
@@ -179,6 +188,7 @@ impl LibraryBrowser {
     }
 
     fn load_detail(&mut self, cx: &mut Context<Self>) {
+        self.editors = forms::Editors::default();
         // Dropping the old GPUI task cancels its continuation, including on a
         // profile reload where the AppID stays the same but its data changes.
         self.detail_task = None;
@@ -250,14 +260,16 @@ impl LibraryBrowser {
 }
 
 impl Render for LibraryBrowser {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.prepare_editors(window, cx);
         v_flex()
+            .relative()
             .size_full()
             .bg(self.palette.content)
             .font_family(cx.theme().font_family.clone())
             .text_size(px(14.))
             .text_color(self.palette.text)
-            .child(self.top_bar(cx))
+            .child(self.top_bar(window.viewport_size().width < px(1150.), cx))
             .child(
                 h_flex()
                     .flex_1()
@@ -266,6 +278,7 @@ impl Render for LibraryBrowser {
                     .child(self.sidebar(cx))
                     .child(self.detail(cx)),
             )
+            .children(self.overlay(cx))
     }
 }
 

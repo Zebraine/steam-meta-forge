@@ -10,8 +10,13 @@ use tempfile::{TempDir, tempdir};
 
 use super::*;
 use crate::{
+    editor::{
+        MetadataDraft, RawValueType, apply_metadata_draft, drop_app_patch, edit_raw_field,
+        save_launch_entries, toggle_app_patch_enabled,
+    },
     format::{install_status, metadata_fields},
     loader::{Options, load_profiles},
+    workflow::apply_reviewed,
 };
 
 // Minimal one-entry v42 shards exercise the real core readers, including both checksums.
@@ -318,4 +323,235 @@ fn command_line_accepts_all_path_overrides() {
     assert_eq!(options.appinfo.as_deref(), Some(Path::new("cache")));
     assert_eq!(options.config_dir.as_deref(), Some(Path::new("cfg")));
     assert_eq!(options.backups.as_deref(), Some(Path::new("bak")));
+}
+
+fn editable(options: Options) -> GuiState {
+    let mut state = loaded(options);
+    let library = state.library.as_ref().unwrap();
+    state.selected_detail = library
+        .workspace
+        .load_app_detail(87, &library.profiles.patches)
+        .unwrap();
+    state
+}
+
+#[test]
+fn profile_edits_preview_apply_and_restore_the_exact_original_shard() {
+    let (_temp, options) = fixture();
+    let mut state = editable(options);
+    let ws = state.library.as_ref().unwrap().workspace.clone();
+    let shard = shard_index_for_app(87);
+    let path = ws.store.shard_path(shard);
+    let original = fs::read(&path).unwrap();
+    state
+        .mutate_active_profile(|patches, app| {
+            let mut draft = MetadataDraft::from_detail(app);
+            draft.name = "Edited".into();
+            draft.publisher = "Custom".into();
+            draft.steam_release_date = "-10".into();
+            apply_metadata_draft(patches, app, &draft)?;
+            Ok(())
+        })
+        .unwrap();
+    state
+        .mutate_active_profile(|patches, app| {
+            let mut entry = smf_core::LaunchEntry {
+                id: "0".into(),
+                executable: "start.sh".into(),
+                ..Default::default()
+            };
+            entry.extra_fields.set("future", VdfValue::Uint64(123));
+            save_launch_entries(patches, app, vec![entry]);
+            Ok(())
+        })
+        .unwrap();
+    state
+        .mutate_active_profile(|patches, app| {
+            edit_raw_field(
+                patches,
+                app.appid,
+                "appinfo/common/rating",
+                Some((RawValueType::Float32, "3.5")),
+            )
+        })
+        .unwrap();
+    let detail = state.selected_detail.as_ref().unwrap();
+    assert_eq!(detail.effective_metadata.name.as_deref(), Some("Edited"));
+    assert_eq!(
+        detail.effective_metadata.launch_entries[0].executable,
+        "start.sh"
+    );
+    assert_eq!(
+        detail
+            .effective_vdf
+            .get_path(&["appinfo", "common", "rating"]),
+        Some(&VdfValue::Float32(3.5))
+    );
+    assert_eq!(detail.metadata.name.as_deref(), Some("zulu"));
+    assert!(detail.raw_vdf.get_path(&["appinfo", "config"]).is_none());
+    let saved = ws.profiles.load_active_profile().unwrap();
+    assert_eq!(saved, *state.library.as_ref().unwrap().profiles.patches);
+    let plan = ws.plan_apply(&saved).unwrap();
+    assert_eq!(plan.total_changed_apps(), 1);
+    assert_eq!(plan.total_changed_shards(), 1);
+    assert_eq!(plan.shards[&shard].apps[0].changes, detail.pending_changes);
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert!(ws.list_backups().unwrap().is_empty());
+    // Only this synthetic cache is touched, even when the host is running Steam.
+    let options = smf_core::ApplyOptions {
+        force_while_steam_running: true,
+        compact_strings: true,
+        ..Default::default()
+    };
+    let report = apply_reviewed(&ws, &saved, &plan, &options).unwrap();
+    assert_eq!(report.applied_apps, [87]);
+    assert_eq!(report.touched_shards, [shard]);
+    assert_ne!(fs::read(&path).unwrap(), original);
+    let applied = ws.load_app_detail(87, &saved).unwrap().unwrap();
+    assert_eq!(applied.metadata, detail.effective_metadata);
+    assert!(applied.pending_changes.is_empty());
+    assert_eq!(ws.plan_apply(&saved).unwrap().unchanged_apps, [87]);
+    let backups = ws.list_backups().unwrap();
+    assert_eq!(backups.len(), 1);
+    assert_eq!(backups[0].affected_apps, [87]);
+    assert_eq!(report.backup_id.as_ref(), Some(&backups[0].id));
+    let restored = ws.restore_backup(&backups[0].id, true).unwrap();
+    assert_eq!(restored.restored_shards, [shard]);
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(ws.plan_apply(&saved).unwrap(), plan);
+}
+
+#[test]
+fn badge_counts_filters_and_preview_follow_each_commit() {
+    let (_temp, options) = fixture();
+    let mut state = editable(options);
+    let check = |state: &GuiState, count, enabled, badge| {
+        let profiles = &state.library.as_ref().unwrap().profiles;
+        let summary = profiles.summaries.iter().find(|s| s.active).unwrap();
+        assert_eq!(
+            (summary.app_count, summary.enabled_app_count),
+            (count, enabled)
+        );
+        assert_eq!(
+            state
+                .filtered_entries()
+                .find(|app| app.appid == 87)
+                .unwrap()
+                .patch_state,
+            badge
+        );
+    };
+    check(&state, 0, 0, PatchState::None);
+    state
+        .mutate_active_profile(|patches, app| {
+            edit_raw_field(
+                patches,
+                app.appid,
+                "appinfo/common/name",
+                Some((RawValueType::String, "Test")),
+            )
+        })
+        .unwrap();
+    check(&state, 1, 1, PatchState::Enabled);
+    state.toggle_modified_only();
+    assert_eq!(ids(&state), [87]);
+    state
+        .mutate_active_profile(|patches, app| {
+            toggle_app_patch_enabled(patches, app.appid);
+            Ok(())
+        })
+        .unwrap();
+    check(&state, 1, 0, PatchState::Disabled);
+    assert!(
+        state
+            .selected_detail
+            .as_ref()
+            .unwrap()
+            .pending_changes
+            .is_empty()
+    );
+    state
+        .mutate_active_profile(|patches, app| {
+            drop_app_patch(patches, app.appid);
+            Ok(())
+        })
+        .unwrap();
+    assert!(state.selected_detail.is_none());
+    assert!(ids(&state).is_empty());
+    state.toggle_modified_only();
+    check(&state, 0, 0, PatchState::None);
+}
+
+#[test]
+fn failed_validation_preview_or_save_leaves_profile_and_view_untouched() {
+    let (_temp, options) = fixture();
+    let mut state = editable(options);
+    let ws = state.library.as_ref().unwrap().workspace.clone();
+    let path = ws.profiles.profile_path("default").unwrap();
+    let before = fs::read(&path).unwrap();
+    let patches = state.library.as_ref().unwrap().profiles.patches.clone();
+    for (key, value) in [
+        ("appinfo/common/name/nested", PatchValue::Int32(5)),
+        ("appinfo/common/invalid", PatchValue::Float32(f32::NAN)),
+    ] {
+        let error = state.mutate_active_profile(|updated, app| {
+            updated.set_field(app.appid, key.split('/'), value);
+            Ok(())
+        });
+        assert!(error.is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(Arc::ptr_eq(
+            &patches,
+            &state.library.as_ref().unwrap().profiles.patches
+        ));
+        let app = state.selected_detail.as_ref().unwrap();
+        assert_eq!(app.effective_vdf, app.raw_vdf);
+        assert!(app.pending_changes.is_empty() && app.patch.is_none());
+    }
+}
+
+#[test]
+fn stale_review_and_concurrent_profile_changes_are_rejected() {
+    let (_temp, options) = fixture();
+    let mut state = editable(options);
+    let ws = state.library.as_ref().unwrap().workspace.clone();
+    state
+        .mutate_active_profile(|patches, app| {
+            edit_raw_field(
+                patches,
+                app.appid,
+                "appinfo/common/name",
+                Some((RawValueType::String, "Test")),
+            )
+        })
+        .unwrap();
+    let saved = ws.profiles.load_active_profile().unwrap();
+    let plan = ws.plan_apply(&saved).unwrap();
+    let options = smf_core::ApplyOptions {
+        force_while_steam_running: true,
+        ..Default::default()
+    };
+    write_app(&ws.installation.root, 87, "Steam update", "Game");
+    let path = ws.store.shard_path(shard_index_for_app(87));
+    let updated = fs::read(&path).unwrap();
+    assert!(apply_reviewed(&ws, &saved, &plan, &options).is_err());
+    let refreshed = ws.plan_apply(&saved).unwrap();
+    ws.profiles
+        .save_profile("default", &PatchSet::default())
+        .unwrap();
+    assert!(apply_reviewed(&ws, &saved, &refreshed, &options).is_err());
+    assert!(
+        state
+            .mutate_active_profile(|patches, app| {
+                toggle_app_patch_enabled(patches, app.appid);
+                Ok(())
+            })
+            .is_err()
+    );
+    assert_eq!(
+        ws.profiles.load_active_profile().unwrap(),
+        PatchSet::default()
+    );
+    assert_eq!(fs::read(path).unwrap(), updated);
+    assert!(ws.list_backups().unwrap().is_empty());
 }

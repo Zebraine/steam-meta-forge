@@ -1,3 +1,6 @@
+mod launch;
+mod metadata;
+mod raw;
 mod tabs;
 
 use gpui_kit::{
@@ -98,8 +101,8 @@ impl LibraryBrowser {
         };
         let content = match state.active_tab {
             DetailTab::Overview => scroll(self.overview(detail)),
-            DetailTab::Metadata => scroll(self.metadata(detail)),
-            DetailTab::LaunchMenu => scroll(self.launch_menu(detail)),
+            DetailTab::Metadata => scroll(self.metadata(detail, cx)),
+            DetailTab::LaunchMenu => scroll(self.launch_menu(detail, cx)),
             DetailTab::RawVdf => self.raw_vdf(cx),
             DetailTab::PendingDiff => scroll(self.pending_diff(detail, cx)),
         };
@@ -140,6 +143,7 @@ impl LibraryBrowser {
     fn hero(&self, detail: &AppDetail) -> Div {
         let p = self.palette;
         let art = &detail.artwork;
+        let compact = self.state.active_tab != DetailTab::Overview;
         let title = detail
             .effective_metadata
             .name
@@ -148,9 +152,9 @@ impl LibraryBrowser {
         let heading = move || {
             div()
                 .font_weight(FontWeight::BOLD)
-                .text_size(px(34.))
-                .line_height(px(42.))
-                .line_clamp(2)
+                .text_size(px(if compact { 24. } else { 34. }))
+                .line_height(px(if compact { 30. } else { 42. }))
+                .line_clamp(if compact { 1 } else { 2 })
                 .child(title.clone())
                 .into_any_element()
         };
@@ -158,7 +162,7 @@ impl LibraryBrowser {
         let brand = if let Some(logo) = &art.logo {
             img(logo.as_path())
                 .image_cache(&self.artwork_cache)
-                .h(px(84.))
+                .h(px(if compact { 48. } else { 84. }))
                 .max_w(relative(0.6))
                 .object_fit(ObjectFit::Contain)
                 .with_fallback(heading)
@@ -171,7 +175,7 @@ impl LibraryBrowser {
         div()
             .relative()
             .flex_shrink_0()
-            .h(px(204.))
+            .h(px(if compact { 84. } else { 204. }))
             .overflow_hidden()
             .bg(linear_gradient(
                 115.,
@@ -284,7 +288,9 @@ impl LibraryBrowser {
                     DetailTab::Metadata => "Metadata".into(),
                     DetailTab::LaunchMenu => format!(
                         "Launch Menu ({})",
-                        detail.effective_metadata.launch_entries.len()
+                        crate::editor::editable_metadata(detail)
+                            .launch_entries
+                            .len()
                     ),
                     DetailTab::RawVdf => "Raw VDF".into(),
                     DetailTab::PendingDiff => {
@@ -306,6 +312,7 @@ impl LibraryBrowser {
                     .hover(move |s| s.text_color(p.text))
                     .child(label)
                     .on_click(cx.listener(move |view, _, _, cx| {
+                        view.editors.feedback = None;
                         view.state.select_tab(tab);
                         view.prepare_tab();
                         cx.notify();

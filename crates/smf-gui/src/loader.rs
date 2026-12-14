@@ -10,7 +10,7 @@ use crate::state::{LibrarySnapshot, Profiles};
 #[derive(Clone, Parser)]
 #[command(
     version,
-    about = "Browse a local Steam v42 library and preview profile changes"
+    about = "Edit Steam v42 metadata in profiles, review changes and restore backups"
 )]
 pub struct Options {
     /// Steam root, appcache, appinfo directory or v42 shard.
