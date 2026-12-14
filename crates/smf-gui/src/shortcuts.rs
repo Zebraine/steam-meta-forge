@@ -1,4 +1,4 @@
-use gpui_kit::Keystroke;
+use gpui_kit::{Keystroke, Modifiers};
 use smf_core::{ShortcutSettings, normalize_shortcut};
 
 use crate::{i18n::Strings, state::DetailTab};
@@ -54,6 +54,58 @@ pub enum Scope {
     OtherModal,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CapturedShortcut {
+    Ignore,
+    Cancel,
+    Recorded(String),
+    Unsupported,
+}
+
+// Capture and dispatch must agree even when a backend uses a key alias.
+fn shortcut_key(stroke: &Keystroke) -> String {
+    let key = stroke.key.trim().to_ascii_lowercase();
+    match key.as_str() {
+        "" if stroke.key == " " => "space".into(),
+        "return" => "enter".into(),
+        "esc" => "escape".into(),
+        _ => key,
+    }
+}
+
+fn shortcut_binding(m: Modifiers, key: &str) -> String {
+    let mut binding = String::with_capacity(24);
+    for (pressed, prefix) in [
+        (m.control, "ctrl-"),
+        (m.alt, "alt-"),
+        (m.shift, "shift-"),
+        (m.platform, "cmd-"),
+    ] {
+        if pressed {
+            binding.push_str(prefix);
+        }
+    }
+    binding.push_str(key);
+    binding
+}
+
+pub fn capture_keystroke(stroke: &Keystroke) -> CapturedShortcut {
+    let key = shortcut_key(stroke);
+    let m = stroke.modifiers;
+    match key.as_str() {
+        "escape" if !m.modified() => CapturedShortcut::Cancel,
+        // XKB can report lock keys with underscores.
+        "" | "control" | "ctrl" | "shift" | "alt" | "option" | "platform" | "cmd" | "command"
+        | "super" | "meta" | "fn" | "function" | "capslock" | "numlock" | "scrolllock"
+        | "caps_lock" | "num_lock" | "scroll_lock" => CapturedShortcut::Ignore,
+        _ if m.function => CapturedShortcut::Unsupported,
+        _ => match normalize_shortcut(&shortcut_binding(m, &key)) {
+            Ok(binding) => CapturedShortcut::Recorded(binding),
+            Err(_) => CapturedShortcut::Unsupported,
+        },
+    }
+}
+
 impl ShortcutAction {
     pub fn tab(self) -> Option<DetailTab> {
         Some(match self {
@@ -88,7 +140,7 @@ impl ShortcutAction {
         if scope == Scope::OtherModal || m.function {
             return None;
         }
-        let key = stroke.key.to_ascii_lowercase();
+        let key = shortcut_key(stroke);
         let plain = !m.control && !m.alt && !m.platform;
         // Ctrl+Shift+A opens Apply, while Ctrl+A belongs to the text editor.
         let editor_key = !m.alt
@@ -102,18 +154,7 @@ impl ShortcutAction {
         if editing && (plain || editor_key) {
             return None;
         }
-        let mut binding = String::with_capacity(24);
-        for (pressed, prefix) in [
-            (m.control, "ctrl-"),
-            (m.alt, "alt-"),
-            (m.shift, "shift-"),
-            (m.platform, "cmd-"),
-        ] {
-            if pressed {
-                binding.push_str(prefix);
-            }
-        }
-        binding.push_str(&key);
+        let binding = shortcut_binding(m, &key);
         Self::ALL.into_iter().find(|action| {
             (scope == Scope::Main || *action == Self::SaveDraft)
                 && action.binding(settings) == binding
@@ -153,6 +194,89 @@ pub fn format_shortcut_display(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{ShortcutAction::*, *};
+
+    #[test]
+    fn capture_cancels_only_on_plain_escape_and_ignores_modifier_and_lock_keys() {
+        for key in ["escape", " Esc "] {
+            let stroke = Keystroke {
+                key: key.into(),
+                ..Default::default()
+            };
+            assert_eq!(capture_keystroke(&stroke), CapturedShortcut::Cancel);
+        }
+        for key in [
+            "",
+            "control",
+            "ctrl",
+            "shift",
+            "alt",
+            "option",
+            "platform",
+            "cmd",
+            "command",
+            "super",
+            "meta",
+            "capslock",
+            "numlock",
+            "scrolllock",
+            "Caps_Lock",
+            "Num_Lock",
+            "Scroll_Lock",
+            "fn",
+            "function",
+        ] {
+            let stroke = Keystroke {
+                key: key.into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                capture_keystroke(&stroke),
+                CapturedShortcut::Ignore,
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn captured_keys_and_aliases_match_the_saved_binding() {
+        for (input, expected) in [
+            ("ctrl-shift-a", "ctrl-shift-a"),
+            ("F5", "f5"),
+            ("alt-up", "alt-up"),
+            ("cmd-k", "cmd-k"),
+            ("ctrl-,", "ctrl-,"),
+            ("ctrl--", "ctrl--"),
+            ("space", "space"),
+            (" ", "space"),
+            ("enter", "enter"),
+            (" Return ", "enter"),
+            ("shift-esc", "shift-escape"),
+            ("cmd-alt-ctrl-shift-escape", "ctrl-alt-shift-cmd-escape"),
+        ] {
+            let stroke = Keystroke::parse(input).unwrap();
+            assert_eq!(
+                capture_keystroke(&stroke),
+                CapturedShortcut::Recorded(expected.into()),
+                "{input}"
+            );
+            let mut settings = ShortcutSettings::default();
+            Reload.set(&mut settings, expected.into());
+            let matched = ShortcutAction::matching(&settings, &stroke, Scope::Main, false);
+            assert_eq!(matched, Some(Reload), "{input}");
+        }
+    }
+
+    #[test]
+    fn capture_rejects_function_modified_and_unsupported_keys() {
+        for input in ["fn-a", "fn-escape", "é", "f13"] {
+            let stroke = Keystroke::parse(input).unwrap();
+            assert_eq!(
+                capture_keystroke(&stroke),
+                CapturedShortcut::Unsupported,
+                "{input}"
+            );
+        }
+    }
 
     #[test]
     fn all_default_bindings_match_exactly() {

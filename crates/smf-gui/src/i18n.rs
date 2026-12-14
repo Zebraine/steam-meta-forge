@@ -607,7 +607,11 @@ strings! {
     reset: "Reset", "重置";
     reset_theme: "Reset to Steam Default", "恢复 Steam 默认配色";
     shortcuts: "Keyboard Shortcuts", "快捷键";
-    shortcut_hint: "Enter Ctrl+Shift+A or ctrl-shift-a. Changes take effect on save.", "支持 Ctrl+Shift+A 或 ctrl-shift-a 格式，保存后生效。";
+    shortcut_hint: "Click a shortcut, then press the new keys. Press Esc to cancel. Changes take effect on save.", "点击快捷键后按下新的按键组合，按 Esc 取消。保存后生效。";
+    record_shortcut: "Click to record shortcut", "点击后按下键盘修改快捷键";
+    recording_shortcut: "Press keys… (Esc to cancel)", "请按下快捷键…（Esc 取消）";
+    unsupported_shortcut: "Unsupported shortcut. Try another key or combination.", "不支持此快捷键，请尝试其他按键或组合。";
+    shortcut_conflict: "Conflict", "冲突";
     reset_shortcuts: "Reset All Shortcuts", "重置全部快捷键";
     invalid_color: "Use #RRGGBB for custom colors.", "请使用 #RRGGBB 格式填写自定义颜色。";
     invalid_shortcut: "Invalid shortcut", "快捷键格式无效";
@@ -653,6 +657,20 @@ mod tests {
     use super::*;
     use crate::editor::OWNS_DLC;
     use crate::workflow::ProfileAction;
+
+    #[test]
+    fn shortcut_recording_explains_capture_cancel_and_errors_in_both_languages() {
+        for (s, click, cancel, unsupported, conflict) in [
+            (&EN, "Click", "Esc to cancel", "Unsupported", "Conflict"),
+            (&ZH, "点击", "Esc 取消", "不支持", "冲突"),
+        ] {
+            assert!(s.shortcut_hint.contains(click) && s.shortcut_hint.contains(cancel));
+            assert!(s.record_shortcut.contains(click));
+            assert!(s.recording_shortcut.contains(cancel));
+            assert!(s.unsupported_shortcut.contains(unsupported));
+            assert_eq!(s.shortcut_conflict, conflict);
+        }
+    }
 
     #[test]
     fn dlc_picker_localizes_labels_hints_and_unnamed_apps() {

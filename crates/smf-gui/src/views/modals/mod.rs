@@ -271,14 +271,17 @@ impl LibraryBrowser {
                 .a11y_synthetic_children(|builder| builder.parent_node().set_modal())
                 .focus_trap("modal-focus", &modal.focus)
                 .capture_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "escape" {
+                    // Recording may have already consumed Escape in the window interceptor.
+                    if event.keystroke.key == "escape" && !window.default_prevented() {
                         cx.stop_propagation();
                         view.close_modal(window, cx);
                     }
                 }))
                 .capture_action(cx.listener(|view, _: &Escape, window, cx| {
                     cx.stop_propagation();
-                    view.close_modal(window, cx);
+                    if !window.default_prevented() && !view.is_recording_shortcut() {
+                        view.close_modal(window, cx);
+                    }
                 }))
                 .child(card)
                 .into_any_element(),

@@ -13,12 +13,19 @@ impl LibraryBrowser {
         let id = window.window_handle().window_id();
         let view = cx.weak_entity();
         cx.intercept_keystrokes(move |event, window, cx| {
-            if window.window_handle().window_id() != id
-                || matches!(event.input_preference, InputPreference::CharacterInput)
-            {
+            if window.window_handle().window_id() != id {
                 return;
             }
             _ = view.update(cx, |view, cx| {
+                if view.is_recording_shortcut() {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    view.record_shortcut_keystroke(&event.keystroke, cx);
+                    return;
+                }
+                if matches!(event.input_preference, InputPreference::CharacterInput) {
+                    return;
+                }
                 let scope = match &view.modal {
                     None => Scope::Main,
                     Some(modal) if modal.is_settings() => Scope::Settings,

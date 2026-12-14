@@ -162,7 +162,6 @@ impl LibraryBrowser {
             Field::Root => {
                 form.draft.steam_root_override = (!value.is_empty()).then(|| value.into())
             }
-            Field::Binding(action) => action.set(&mut form.draft.shortcuts, value.into()),
             Field::Color(slot) => {
                 if let Some(palette) = form.set_color(slot, value) {
                     self.preview_theme(palette, cx);
@@ -187,7 +186,6 @@ impl LibraryBrowser {
             Field::Languages => &form.languages,
             Field::Root => &form.root,
             Field::Color(slot) => &form.colors[slot as usize],
-            Field::Binding(action) => &form.bindings[action as usize],
         };
         input.update(cx, |input, cx| input.set_value(value.clone(), window, cx));
         self.setting_changed(key, &value, cx);

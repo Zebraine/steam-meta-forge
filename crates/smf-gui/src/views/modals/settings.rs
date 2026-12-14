@@ -18,8 +18,9 @@ use crate::{
     views::forms::button,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Section {
+    #[default]
     General,
     Appearance,
     Shortcuts,
@@ -30,18 +31,19 @@ enum Field {
     Languages,
     Root,
     Color(ThemeColorSlot),
-    Binding(ShortcutAction),
 }
 
 type SettingInput = Entity<input::InputState>;
 
-pub(super) struct Settings {
+// The draft and recording state can be exercised without a window or live inputs.
+#[derive(Default)]
+pub(super) struct Settings<I = SettingInput> {
     section: Section,
     draft: AppConfigState,
-    languages: SettingInput,
-    root: SettingInput,
-    colors: [SettingInput; 11],
-    bindings: [SettingInput; 14],
+    languages: I,
+    root: I,
+    colors: [I; 11],
+    recording: Option<ShortcutAction>,
     _events: Vec<Subscription>,
     saved: bool,
     error: Option<String>,
@@ -80,12 +82,19 @@ impl Settings {
             languages,
             root,
             colors: appearance::inputs(&draft.theme, &mut field),
-            bindings: shortcuts::inputs(&draft.shortcuts, &mut field),
+            recording: None,
             draft,
             _events: events,
             saved: false,
             error: None,
         }
+    }
+}
+
+impl<I> Settings<I> {
+    fn select_section(&mut self, section: Section) {
+        self.cancel_recording();
+        self.section = section;
     }
 
     fn changed(&mut self) {
@@ -147,7 +156,9 @@ impl LibraryBrowser {
         let Some(form) = self.settings_mut() else {
             return;
         };
+        form.cancel_recording();
         if validation_error(&form.draft, s).is_some() {
+            cx.notify();
             return;
         }
         let draft = form.draft.clone();
@@ -193,7 +204,7 @@ impl LibraryBrowser {
                         if let Some(modal) = &mut view.modal
                             && let Panel::Settings(form) = &mut modal.panel
                         {
-                            form.section = section;
+                            form.select_section(section);
                             modal.scroll.set_offset(Point::default());
                             window.focus(&modal.focus, cx);
                             cx.notify();
@@ -208,7 +219,7 @@ impl LibraryBrowser {
         };
         let invalid = validation_error(&form.draft, s);
         let disabled = self.state.loading.is_some() || invalid.is_some();
-        let error = invalid.or_else(|| form.error.clone());
+        let show_saved = form.saved && form.error.is_none() && invalid.is_none();
         let footer = h_flex()
             .gap(px(10.))
             .flex_shrink_0()
@@ -216,14 +227,14 @@ impl LibraryBrowser {
             .border_t_1()
             .border_color(p.border)
             .child(
-                div()
+                v_flex()
                     .flex_1()
                     .min_w_0()
                     .text_size(px(13.))
-                    .when_some(error, |d, error| d.text_color(p.warning).child(error))
-                    .when(form.saved, |d| {
-                        d.text_color(p.enabled).child(s.settings_saved)
-                    }),
+                    .text_color(if show_saved { p.enabled } else { p.warning })
+                    .children(invalid)
+                    .children(form.error.clone())
+                    .when(show_saved, |d| d.child(s.settings_saved)),
             )
             .child(
                 button("cancel-settings", s.cancel)
