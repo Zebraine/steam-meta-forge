@@ -1,18 +1,55 @@
 use gpui_kit::{
     component::{
-        Disableable, IconName, Sizable,
+        Disableable, IconName, Sizable, WindowExt,
         button::{Button, ButtonVariants},
         h_flex,
+        notification::Notification,
         tooltip::Tooltip,
     },
     prelude::FluentBuilder,
     *,
 };
+use smf_core::{CoreError, ProfileStore, ThemeAppearance, ThemeSettings};
 
 use super::{LibraryBrowser, dot, icon};
-use crate::{TITLE, format::version_label, shortcuts::ShortcutAction};
+use crate::{TITLE, format::version_label, shortcuts::ShortcutAction, theme::ThemePalette};
+
+fn toggle_appearance(store: &ProfileStore, theme: &mut ThemeSettings) -> Result<(), CoreError> {
+    let next = match theme.appearance {
+        ThemeAppearance::Dark => ThemeAppearance::Light,
+        ThemeAppearance::Light => ThemeAppearance::Dark,
+    };
+    // The profile or other preferences may have changed on disk since startup.
+    store.update_state(|state| {
+        state.theme.appearance = next;
+        Ok(())
+    })?;
+    theme.appearance = next;
+    Ok(())
+}
 
 impl LibraryBrowser {
+    fn switch_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal.is_some() {
+            return;
+        }
+        match self
+            .options
+            .profile_store()
+            .and_then(|store| toggle_appearance(&store, &mut self.config.theme))
+        {
+            Ok(()) => self.preview_theme(ThemePalette::from_settings(&self.config.theme), cx),
+            Err(error) => window.push_notification(
+                Notification::error(format!(
+                    "{} {}",
+                    self.strings.save_failed,
+                    self.strings.error(&error)
+                )),
+                cx,
+            ),
+        }
+    }
+
     pub(super) fn top_bar(&self, compact: bool, cx: &Context<Self>) -> Div {
         let p = self.palette;
         let tip = self.shortcut_tip(ShortcutAction::OpenApply);
@@ -98,6 +135,10 @@ impl LibraryBrowser {
             .map_or(0, |s| s.enabled_app_count);
         let patch_color = if enabled > 0 { p.enabled } else { p.secondary };
         let unavailable = state.loading.is_some() || profiles.is_none();
+        let (mode_icon, mode_tip) = match p.appearance {
+            ThemeAppearance::Dark => (IconName::Sun, self.strings.switch_to_light),
+            ThemeAppearance::Light => (IconName::Moon, self.strings.switch_to_dark),
+        };
 
         h_flex()
             .h(px(44.))
@@ -184,6 +225,16 @@ impl LibraryBrowser {
                     .child(self.strings.apply_label(enabled)),
             )
             .child(
+                Button::new("toggle-appearance")
+                    .small()
+                    .ghost()
+                    .icon(mode_icon)
+                    .tooltip(mode_tip)
+                    .on_click(
+                        cx.listener(|view, _, window, cx| view.switch_appearance(window, cx)),
+                    ),
+            )
+            .child(
                 Button::new("settings")
                     .small()
                     .icon(IconName::Settings)
@@ -191,5 +242,48 @@ impl LibraryBrowser {
                     .tooltip(self.shortcut_tip(ShortcutAction::OpenSettings))
                     .on_click(cx.listener(|view, _, window, cx| view.open_settings(window, cx))),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::toggle_appearance;
+    use smf_core::{ProfileStore, ThemeAppearance, ThemePreset, ThemeSettings};
+
+    #[test]
+    fn quick_toggle_persists_only_appearance_and_preserves_the_active_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ProfileStore::open(temp.path()).unwrap();
+        let mut config = store.ensure_initialized().unwrap();
+        config.theme.preset = ThemePreset::Catppuccin;
+        config.theme.custom.card = Some("#abcdef".into());
+        store.save_state(&config).unwrap();
+        store.create_profile("other", None).unwrap();
+        store.set_active_profile("other").unwrap();
+        let mut expected = store.load_state().unwrap();
+        for appearance in [ThemeAppearance::Light, ThemeAppearance::Dark] {
+            toggle_appearance(&store, &mut config.theme).unwrap();
+            expected.theme.appearance = appearance;
+            assert_eq!(config.theme, expected.theme);
+            assert_eq!(
+                ProfileStore::open(temp.path())
+                    .unwrap()
+                    .load_state()
+                    .unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn failed_quick_toggle_preserves_the_visible_mode_and_invalid_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = ProfileStore::open(temp.path()).unwrap();
+        let path = temp.path().join("state.json");
+        std::fs::write(&path, "invalid").unwrap();
+        let mut theme = ThemeSettings::default();
+        assert!(toggle_appearance(&store, &mut theme).is_err());
+        assert_eq!(theme.appearance, ThemeAppearance::Dark);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "invalid");
     }
 }

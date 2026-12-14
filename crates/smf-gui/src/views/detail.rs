@@ -165,6 +165,7 @@ impl LibraryBrowser {
             .unwrap_or_else(|| format!("{} {}", self.strings.app, detail.appid));
         let heading = move || {
             div()
+                .text_color(Hsla::white())
                 .font_weight(FontWeight::BOLD)
                 .text_size(px(if compact { 24. } else { 34. }))
                 .line_height(px(if compact { 30. } else { 42. }))
@@ -205,10 +206,11 @@ impl LibraryBrowser {
                         .object_fit(ObjectFit::Cover),
                 )
             })
+            // Artwork and title logos need a dark backdrop even in a light interface.
             .child(div().absolute().size_full().bg(linear_gradient(
                 180.,
-                linear_color_stop(p.input.opacity(0.), 0.16),
-                linear_color_stop(p.top.opacity(0.94), 1.),
+                linear_color_stop(Hsla::black().opacity(0.15), 0.),
+                linear_color_stop(Hsla::black().opacity(0.90), 0.86),
             )))
             .child(
                 v_flex()

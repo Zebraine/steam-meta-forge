@@ -39,11 +39,7 @@ impl LibraryBrowser {
                 .text_size(px(13.))
                 .bg(if selected { p.selected } else { p.panel })
                 .text_color(if selected { p.blue } else { p.secondary })
-                .hover(move |style| {
-                    style
-                        .bg(if selected { p.hero } else { p.hover })
-                        .text_color(p.text)
-                })
+                .hover(move |style| style.bg(p.hover).text_color(p.text))
                 .on_click(cx.listener(move |this, _, _, cx| this.filter(apply, cx)))
                 .child(icon(name, if selected { p.blue } else { p.secondary }, 14.))
                 .child(label)

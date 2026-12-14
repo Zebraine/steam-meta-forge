@@ -4,8 +4,8 @@ use serde_json::json;
 use tempfile::tempdir;
 
 use crate::{
-    AppConfigState, CoreError, CustomThemeColors, ProfileStore, ShortcutSettings, ThemePreset,
-    ThemeSettings, UiLanguage, normalize_hex_rgb, normalize_shortcut, parse_hex_rgb,
+    AppConfigState, CoreError, CustomThemeColors, ProfileStore, ShortcutSettings, ThemeAppearance,
+    ThemePreset, ThemeSettings, UiLanguage, normalize_hex_rgb, normalize_shortcut, parse_hex_rgb,
 };
 
 #[test]
@@ -45,19 +45,69 @@ fn language_codes_names_and_steam_fallbacks_are_stable() {
 }
 
 #[test]
-fn theme_presets_and_sparse_custom_colors_round_trip() {
-    for (preset, code) in [
-        (ThemePreset::Steam, "steam"),
-        (ThemePreset::SteamMidnight, "steam-midnight"),
-        (ThemePreset::SteamSlate, "steam-slate"),
-        (ThemePreset::Custom, "custom"),
+fn theme_appearance_defaults_to_dark_and_round_trips() {
+    assert_eq!(ThemeAppearance::default(), ThemeAppearance::Dark);
+    assert_eq!(ThemeSettings::default().appearance, ThemeAppearance::Dark);
+    for (appearance, code) in [
+        (ThemeAppearance::Dark, "dark"),
+        (ThemeAppearance::Light, "light"),
     ] {
+        assert_eq!(serde_json::to_value(appearance).unwrap(), code);
+        assert_eq!(
+            serde_json::from_value::<ThemeAppearance>(json!(code)).unwrap(),
+            appearance
+        );
+    }
+}
+
+#[test]
+fn legacy_steam_presets_load_as_steam_dark_without_losing_overrides() {
+    let temp = tempdir().unwrap();
+    let store = ProfileStore::open(temp.path()).unwrap();
+    for preset in ["steam", "steam-midnight", "steam-slate"] {
+        let legacy = json!({
+            "active_profile": "old",
+            "theme": {"preset": preset, "custom": {"card": "#234567"}}
+        });
+        fs::write(temp.path().join("state.json"), legacy.to_string()).unwrap();
+        let state = store.load_state().unwrap();
+        assert_eq!(state.active_profile, "old");
+        assert_eq!(state.theme.preset, ThemePreset::Steam);
+        assert_eq!(state.theme.appearance, ThemeAppearance::Dark);
+        assert_eq!(state.theme.custom.card.as_deref(), Some("#234567"));
+        assert_eq!(
+            serde_json::to_value(state).unwrap()["theme"]["preset"],
+            "steam"
+        );
+    }
+}
+
+#[test]
+fn theme_presets_and_sparse_custom_colors_round_trip() {
+    assert!(!ThemePreset::BUILT_IN.contains(&ThemePreset::Custom));
+    assert_eq!(ThemePreset::ALL.last(), Some(&ThemePreset::Custom));
+    let codes = [
+        "steam",
+        "ayu",
+        "gruvbox",
+        "nord",
+        "solarized",
+        "tokyo-night",
+        "dracula",
+        "catppuccin",
+        "one",
+        "everforest",
+        "rose-pine",
+        "kanagawa",
+        "custom",
+    ];
+    for (preset, code) in ThemePreset::ALL.into_iter().zip(codes) {
         let theme: ThemeSettings = serde_json::from_value(json!({"preset": code})).unwrap();
         assert_eq!(theme.preset, preset);
         assert_eq!(theme.custom, CustomThemeColors::default());
         assert_eq!(
             serde_json::to_value(theme).unwrap(),
-            json!({"preset": code, "custom": {}})
+            json!({"preset": code, "appearance": "dark", "custom": {}})
         );
     }
     let theme: ThemeSettings =
@@ -259,6 +309,7 @@ fn updating_legacy_state_preserves_preferences_and_writes_top_level_settings() {
         .update_state(|state| {
             state.ui_language = UiLanguage::ZhCn;
             state.theme.preset = ThemePreset::Custom;
+            state.theme.appearance = ThemeAppearance::Light;
             state.theme.custom.accent = Some(normalize_hex_rgb(" #0AbCdF ")?);
             state.shortcuts.reload = normalize_shortcut("F5")?;
             Ok(())
@@ -271,7 +322,7 @@ fn updating_legacy_state_preserves_preferences_and_writes_top_level_settings() {
     assert_eq!(saved["ui_language"], "zh-CN");
     assert_eq!(
         saved["theme"],
-        json!({"preset": "custom", "custom": {"accent": "#0abcdf"}})
+        json!({"preset": "custom", "appearance": "light", "custom": {"accent": "#0abcdf"}})
     );
     assert_eq!(saved["shortcuts"]["reload"], "f5");
     assert!(saved.get("interface").is_none());

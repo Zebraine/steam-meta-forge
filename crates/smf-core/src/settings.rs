@@ -38,12 +38,49 @@ impl UiLanguage {
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
+pub enum ThemeAppearance {
+    #[default]
+    Dark,
+    Light,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
 pub enum ThemePreset {
     #[default]
+    #[serde(alias = "steam-midnight", alias = "steam-slate")]
     Steam,
-    SteamMidnight,
-    SteamSlate,
+    Ayu,
+    Gruvbox,
+    Nord,
+    Solarized,
+    TokyoNight,
+    Dracula,
+    Catppuccin,
+    One,
+    Everforest,
+    RosePine,
+    Kanagawa,
     Custom,
+}
+
+impl ThemePreset {
+    pub const ALL: [Self; 13] = [
+        Self::Steam,
+        Self::Ayu,
+        Self::Gruvbox,
+        Self::Nord,
+        Self::Solarized,
+        Self::TokyoNight,
+        Self::Dracula,
+        Self::Catppuccin,
+        Self::One,
+        Self::Everforest,
+        Self::RosePine,
+        Self::Kanagawa,
+        Self::Custom,
+    ];
+    pub const BUILT_IN: [Self; 12] = *Self::ALL.first_chunk().unwrap();
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -116,6 +153,7 @@ impl CustomThemeColors {
 #[serde(default)]
 pub struct ThemeSettings {
     pub preset: ThemePreset,
+    pub appearance: ThemeAppearance,
     pub custom: CustomThemeColors,
 }
 

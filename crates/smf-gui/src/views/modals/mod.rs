@@ -263,7 +263,7 @@ impl LibraryBrowser {
                 .size_full()
                 .items_center()
                 .justify_center()
-                .bg(p.input.opacity(0.82))
+                .bg(p.overlay())
                 .occlude()
                 .id("dialog-host")
                 .role(Role::Dialog)

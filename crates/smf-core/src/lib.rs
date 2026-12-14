@@ -36,8 +36,8 @@ pub use profile::{
     AppConfigState, InterfaceSettings, ProfileStore, ProfileSummary, validate_profile_id,
 };
 pub use settings::{
-    CustomThemeColors, ShortcutSettings, ThemePreset, ThemeSettings, UiLanguage, normalize_hex_rgb,
-    normalize_shortcut, parse_hex_rgb,
+    CustomThemeColors, ShortcutSettings, ThemeAppearance, ThemePreset, ThemeSettings, UiLanguage,
+    normalize_hex_rgb, normalize_shortcut, parse_hex_rgb,
 };
 pub use smf_vdf::{
     AppInfoStore, AppInfoVersion, MonolithicAppInfo, MonolithicStore, V42Store, VdfMap, VdfValue,

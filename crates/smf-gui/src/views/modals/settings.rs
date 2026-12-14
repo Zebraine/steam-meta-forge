@@ -1,6 +1,6 @@
 use gpui_kit::{
     component::{
-        Disableable, Sizable,
+        Disableable, IconName, Sizable,
         button::ButtonVariants,
         h_flex,
         input::{Input, InputEvent, InputState},
@@ -10,8 +10,8 @@ use gpui_kit::{
     *,
 };
 use smf_core::{
-    AppConfigState, ShortcutSettings, ThemePreset, ThemeSettings, UiLanguage, normalize_shortcut,
-    parse_hex_rgb,
+    AppConfigState, ShortcutSettings, ThemeAppearance, ThemePreset, ThemeSettings, UiLanguage,
+    normalize_shortcut, parse_hex_rgb,
 };
 
 use super::{LibraryBrowser, Modal, Panel};
@@ -20,7 +20,7 @@ use crate::{
     loader::save_settings,
     shortcuts::{ShortcutAction, format_shortcut_display},
     theme::{ThemeColorSlot, ThemePalette},
-    views::forms::button,
+    views::{forms::button, icon},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,7 +99,7 @@ impl Settings {
             }));
             input
         };
-        let steam = ThemePalette::steam_default();
+        let steam = ThemePalette::for_preset(ThemePreset::Steam, &draft.theme);
         Self {
             section: Section::General,
             languages: field(
@@ -117,12 +117,10 @@ impl Settings {
                 "/path/to/Steam".into(),
             ),
             colors: ThemeColorSlot::ALL.map(|slot| {
-                let rgb = slot.color(&steam).to_rgb();
-                let byte = |v: f32| (v * 255.).round() as u8;
                 field(
                     Field::Color(slot),
                     slot.get(&draft.theme.custom).unwrap_or_default().into(),
-                    format!("#{:02x}{:02x}{:02x}", byte(rgb.r), byte(rgb.g), byte(rgb.b)),
+                    slot.hex(&steam),
                 )
             }),
             bindings: ShortcutAction::ALL.map(|action| {
@@ -178,8 +176,11 @@ impl LibraryBrowser {
         }
     }
 
-    fn preview_theme(&mut self, theme: &ThemeSettings, cx: &mut Context<Self>) {
-        let palette = ThemePalette::from_settings(theme);
+    pub(in crate::views) fn preview_theme(
+        &mut self,
+        palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) {
         if self.palette != palette {
             self.palette = palette;
             palette.install(cx);
@@ -189,7 +190,41 @@ impl LibraryBrowser {
 
     pub(super) fn restore_interface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.preview_language(self.config.ui_language, window, cx);
-        self.preview_theme(&self.config.theme.clone(), cx);
+        self.preview_theme(ThemePalette::from_settings(&self.config.theme), cx);
+    }
+
+    // Apply a preset, mode or bulk edit in one preview, without emitting 11 input changes.
+    fn edit_theme(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(&mut ThemeSettings),
+    ) {
+        let Some(form) = self.settings_mut() else {
+            return;
+        };
+        let mut next = form.draft.theme.clone();
+        edit(&mut next);
+        if next.appearance != form.draft.theme.appearance {
+            let steam = ThemePalette::for_preset(ThemePreset::Steam, &next);
+            for slot in ThemeColorSlot::ALL {
+                form.colors[slot as usize].update(cx, |input, cx| {
+                    input.set_placeholder(slot.hex(&steam), window, cx)
+                });
+            }
+        }
+        if next.custom != form.draft.theme.custom {
+            for slot in ThemeColorSlot::ALL {
+                let value = slot.get(&next.custom).unwrap_or_default();
+                form.colors[slot as usize]
+                    .update(cx, |input, cx| input.set_value(value, window, cx));
+            }
+        }
+        form.changed();
+        form.draft.theme = next;
+        let palette = ThemePalette::from_settings(&form.draft.theme);
+        self.preview_theme(palette, cx);
+        cx.notify();
     }
 
     fn setting_changed(&mut self, key: Field, value: &str, cx: &mut Context<Self>) {
@@ -213,8 +248,8 @@ impl LibraryBrowser {
                     if !value.is_empty() {
                         form.draft.theme.preset = ThemePreset::Custom;
                     }
-                    let theme = form.draft.theme.clone();
-                    self.preview_theme(&theme, cx);
+                    let palette = ThemePalette::from_settings(&form.draft.theme);
+                    self.preview_theme(palette, cx);
                 }
             }
         }
@@ -457,63 +492,134 @@ impl LibraryBrowser {
             )
     }
 
+    fn preset_card(
+        &self,
+        preset: ThemePreset,
+        theme: &ThemeSettings,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let p = self.palette;
+        let preview = ThemePalette::for_preset(preset, theme);
+        let (name, variant) = self.strings.preset_labels(preset, theme.appearance);
+        let selected = theme.preset == preset;
+        let swatches = [preview.top, preview.sidebar, preview.card, preview.accent];
+        let select = move |view: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+            view.edit_theme(window, cx, |draft| draft.preset = preset);
+        };
+        v_flex()
+            .id(("preset", preset as usize))
+            .role(Role::Button)
+            .aria_label(format!("{name} · {variant}"))
+            .aria_selected(selected)
+            .focusable()
+            .tab_stop(true)
+            .cursor_pointer()
+            .px(px(12.))
+            .py(px(8.))
+            .gap(px(3.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(if selected { p.blue } else { p.border })
+            .bg(if selected { p.selected } else { p.panel })
+            .hover(move |e| e.border_color(p.blue))
+            .focus(move |e| e.border_color(p.blue))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(name)
+                    .when(selected, |row| {
+                        row.child(icon(IconName::Check, p.text, 14.))
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(if selected { p.text } else { p.secondary })
+                    .child(variant),
+            )
+            .child(
+                h_flex()
+                    .pt(px(2.))
+                    .gap(px(5.))
+                    .children(swatches.map(|color| {
+                        div()
+                            .size(px(15.))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(p.secondary.opacity(0.4))
+                            .bg(color)
+                    })),
+            )
+            .on_click(cx.listener(move |view, _, window, cx| select(view, window, cx)))
+            .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "space" | "enter") {
+                    cx.stop_propagation();
+                    select(view, window, cx);
+                }
+            }))
+    }
+
     fn appearance(&self, form: &Settings, cx: &Context<Self>) -> Div {
         let s = self.strings;
         let p = self.palette;
         let theme = &form.draft.theme;
-        let presets = h_flex().gap(px(10.)).children(
-            [
-                (ThemePreset::Steam, s.steam_default),
-                (ThemePreset::SteamMidnight, s.midnight),
-                (ThemePreset::SteamSlate, s.slate),
-                (ThemePreset::Custom, s.custom),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(index, (preset, label))| {
-                let preview = ThemePalette::from_settings(&ThemeSettings {
-                    preset,
-                    custom: theme.custom.clone(),
-                });
-                let selected = theme.preset == preset;
-                v_flex()
-                    .id(("preset", index))
-                    .cursor_pointer()
+        let modes = h_flex()
+            .bg(p.card)
+            .rounded(px(6.))
+            .p(px(15.))
+            .gap(px(8.))
+            .child(
+                div()
                     .flex_1()
-                    .items_center()
-                    .py(px(10.))
-                    .gap(px(8.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(if selected { p.accent } else { p.border })
-                    .bg(if selected { p.selected } else { p.panel })
-                    .hover(move |e| e.border_color(p.blue))
-                    .child(h_flex().gap(px(6.)).children(
-                        [preview.top, preview.sidebar, preview.card, preview.accent].map(|color| {
-                            div()
-                                .size(px(16.))
-                                .rounded_full()
-                                .border_1()
-                                .border_color(p.secondary.opacity(0.35))
-                                .bg(color)
-                        }),
-                    ))
-                    .child(div().text_size(px(13.)).child(label))
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        if let Some(form) = view.settings_mut() {
-                            form.changed();
-                            form.draft.theme.preset = preset;
-                            let theme = form.draft.theme.clone();
-                            view.preview_theme(&theme, cx);
-                            cx.notify();
-                        }
-                    }))
-            }),
-        );
-        let custom = ThemePalette::from_settings(&ThemeSettings {
-            preset: ThemePreset::Custom,
-            custom: theme.custom.clone(),
-        });
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(s.appearance_mode),
+            )
+            .children(
+                [
+                    (ThemeAppearance::Dark, IconName::Moon, s.dark),
+                    (ThemeAppearance::Light, IconName::Sun, s.light),
+                ]
+                .map(|(appearance, icon, label)| {
+                    button(("appearance", appearance as usize), label)
+                        .icon(icon)
+                        .w(px(116.))
+                        .when(theme.appearance == appearance, |b| b.primary())
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.edit_theme(window, cx, |draft| draft.appearance = appearance);
+                        }))
+                }),
+            );
+        let presets = div()
+            .grid()
+            .grid_cols(4)
+            .gap(px(8.))
+            .children(ThemePreset::ALL.map(|preset| self.preset_card(preset, theme, cx)))
+            .child(
+                h_flex()
+                    .col_span(3)
+                    .gap(px(12.))
+                    .pl(px(8.))
+                    .child(
+                        button("copy-preset", s.copy_preset)
+                            .icon(IconName::Copy)
+                            .disabled(theme.preset == ThemePreset::Custom)
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                let custom = view.palette.to_custom_colors();
+                                view.edit_theme(window, cx, |draft| {
+                                    draft.custom = custom;
+                                    draft.preset = ThemePreset::Custom;
+                                });
+                            })),
+                    )
+                    .child(button("reset-theme", s.reset_theme).on_click(cx.listener(
+                        |view, _, window, cx| {
+                            view.edit_theme(window, cx, |draft| *draft = ThemeSettings::default());
+                        },
+                    ))),
+            );
+        let custom = ThemePalette::for_preset(ThemePreset::Custom, theme);
         let row = |slot: ThemeColorSlot| {
             let index = slot as usize;
             let invalid = slot
@@ -557,23 +663,9 @@ impl LibraryBrowser {
         );
         v_flex()
             .gap(px(14.))
+            .child(modes)
             .child(self.settings_group(s.preset, "").child(presets))
             .child(colors)
-            .child(
-                h_flex().child(button("reset-theme", s.reset_theme).on_click(cx.listener(
-                    |view, _, window, cx| {
-                        if let Some(form) = view.settings_mut() {
-                            for input in &form.colors {
-                                input.update(cx, |input, cx| input.set_value("", window, cx));
-                            }
-                            form.changed();
-                            form.draft.theme = ThemeSettings::default();
-                            view.preview_theme(&ThemeSettings::default(), cx);
-                            cx.notify();
-                        }
-                    },
-                ))),
-            )
     }
 
     fn keyboard(&self, form: &Settings, cx: &Context<Self>) -> Div {

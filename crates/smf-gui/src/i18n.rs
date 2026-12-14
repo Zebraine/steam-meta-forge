@@ -1,4 +1,4 @@
-use smf_core::{CoreError, SteamInstallKind, UiLanguage};
+use smf_core::{CoreError, SteamInstallKind, ThemeAppearance, ThemePreset, UiLanguage};
 
 // Each entry produces a typed field for both languages. Missing translations
 // are compile errors, and views never need string keys or a global locale.
@@ -81,6 +81,36 @@ impl Strings {
             SteamInstallKind::MacOsDefault => self.mac_default,
             SteamInstallKind::WindowsDefault => self.win_default,
         }
+    }
+
+    pub fn preset_labels(
+        &self,
+        preset: ThemePreset,
+        appearance: ThemeAppearance,
+    ) -> (&'static str, &'static str) {
+        use ThemePreset::*;
+        let (name, dark, light) = match preset {
+            Steam => (self.steam_default, self.dark, self.light),
+            Ayu => ("Ayu", self.dark, self.light),
+            Gruvbox => ("Gruvbox", self.dark, self.light),
+            Nord => ("Nord", self.polar_night, self.snow_storm),
+            Solarized => ("Solarized", self.dark, self.light),
+            TokyoNight => ("Tokyo Night", self.night, self.day),
+            Dracula => ("Dracula", self.dark, self.alucard),
+            Catppuccin => ("Catppuccin", self.mocha, self.latte),
+            One => ("One", self.dark, self.light),
+            Everforest => ("Everforest", self.dark, self.light),
+            RosePine => ("Rosé Pine", self.main, self.dawn),
+            Kanagawa => ("Kanagawa", self.wave, self.lotus),
+            Custom => (self.custom, self.dark, self.light),
+        };
+        (
+            name,
+            match appearance {
+                ThemeAppearance::Dark => dark,
+                ThemeAppearance::Light => light,
+            },
+        )
     }
 
     pub fn launch_labels(&self) -> [&'static str; 10] {
@@ -388,11 +418,26 @@ strings! {
     cli_hint: "The --appinfo path takes priority for this session.", "本次启动优先使用 --appinfo 指定的路径。";
     clear: "Clear", "清空";
     appearance: "Appearance & Custom Colors", "外观与自定义配色";
+    appearance_mode: "Appearance Mode", "外观模式";
+    dark: "Dark", "深色";
+    light: "Light", "浅色";
+    switch_to_light: "Switch to light mode", "切换到浅色模式";
+    switch_to_dark: "Switch to dark mode", "切换到深色模式";
     preset: "Theme Preset", "主题预设";
     steam_default: "Steam Default", "Steam 默认";
-    midnight: "Steam Midnight", "Steam 午夜";
-    slate: "Steam Slate", "Steam 岩灰";
+    polar_night: "Polar Night", "极夜";
+    snow_storm: "Snow Storm", "暴雪";
+    night: "Night", "夜晚";
+    day: "Day", "白昼";
+    alucard: "Alucard", "阿鲁卡多";
+    mocha: "Mocha", "摩卡";
+    latte: "Latte", "拿铁";
+    main: "Main", "经典";
+    dawn: "Dawn", "黎明";
+    wave: "Wave", "海浪";
+    lotus: "Lotus", "莲花";
     custom: "Custom", "自定义";
+    copy_preset: "Copy preset to Custom", "将当前预设复制到自定义";
     custom_colors: "Custom Colors", "自定义配色";
     color_hint: "Enter #RRGGBB to preview a custom color. Blank fields use Steam defaults.", "输入 #RRGGBB 实时预览自定义颜色。留空使用 Steam 默认值。";
     top_bar: "Top Bar", "顶栏";
@@ -454,6 +499,21 @@ strings! {
 mod tests {
     use super::*;
     use crate::workflow::ProfileAction;
+
+    #[test]
+    fn preset_cards_show_localized_variants_for_each_appearance() {
+        for preset in ThemePreset::ALL {
+            let (name, dark) = EN.preset_labels(preset, ThemeAppearance::Dark);
+            let (light_name, light) = EN.preset_labels(preset, ThemeAppearance::Light);
+            assert_eq!(name, light_name);
+            assert_ne!(dark, light);
+            let (_, zh_dark) = ZH.preset_labels(preset, ThemeAppearance::Dark);
+            let (_, zh_light) = ZH.preset_labels(preset, ThemeAppearance::Light);
+            assert_ne!(zh_dark, zh_light);
+            assert_ne!(zh_dark, dark);
+            assert_ne!(zh_light, light);
+        }
+    }
 
     #[test]
     fn metadata_hints_explain_local_and_online_sources_in_both_languages() {
