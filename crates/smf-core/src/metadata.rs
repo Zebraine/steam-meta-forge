@@ -1,0 +1,220 @@
+use serde::{Deserialize, Serialize};
+use smf_vdf::{VdfMap, VdfValue};
+
+use crate::CoreError;
+
+const LAUNCH_PATH: &[&str] = &["appinfo", "config", "launch"];
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaunchEntry {
+    pub id: String,
+    pub executable: String,
+    pub arguments: Option<String>,
+    pub workingdir: Option<String>,
+    pub description: Option<String>,
+    pub launch_type: Option<String>,
+    pub oslist: Option<String>,
+    pub osarch: Option<String>,
+    pub betakey: Option<String>,
+    pub ownsdlc: Option<String>,
+    #[serde(default)]
+    pub extra_fields: VdfMap,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct AppMetadataView {
+    pub appid: u32,
+    pub name: Option<String>,
+    pub sort_as: Option<String>,
+    pub app_type: Option<String>,
+    pub developer: Option<String>,
+    pub publisher: Option<String>,
+    pub oslist: Option<String>,
+    pub steam_release_date: Option<i32>,
+    pub original_release_date: Option<i32>,
+    pub installdir: Option<String>,
+    pub icon: Option<String>,
+    pub launch_entries: Vec<LaunchEntry>,
+}
+
+pub fn extract_metadata(appid: u32, vdf: &VdfMap) -> AppMetadataView {
+    let common = |key| vdf.get_path(&["appinfo", "common", key]);
+    let text = |key| common(key)?.as_str().map(str::to_owned);
+    let date = |key| {
+        let value = common(key)?;
+        value.as_i32().or_else(|| value.as_str()?.parse().ok())
+    };
+    let company = |role| {
+        vdf.get_path(&["appinfo", "extended", role])
+            .and_then(VdfValue::as_str)
+            .map(str::to_owned)
+            .or_else(|| text(role))
+            .or_else(|| {
+                common("associations")?
+                    .as_map()?
+                    .entries()
+                    .iter()
+                    .find_map(|(_, item)| {
+                        let item = item.as_map()?;
+                        if item.get("type")?.as_str()? == role {
+                            item.get("name")?.as_str().map(str::to_owned)
+                        } else {
+                            None
+                        }
+                    })
+            })
+    };
+    AppMetadataView {
+        appid,
+        name: text("name"),
+        sort_as: text("sort_as"),
+        app_type: text("type"),
+        developer: company("developer"),
+        publisher: company("publisher"),
+        oslist: text("oslist"),
+        steam_release_date: date("steam_release_date"),
+        original_release_date: date("original_release_date"),
+        installdir: vdf
+            .get_path(&["appinfo", "config", "installdir"])
+            .and_then(VdfValue::as_str)
+            .map(str::to_owned),
+        icon: text("icon"),
+        launch_entries: extract_launch_entries(vdf),
+    }
+}
+
+// Leave unrecognized types and later occurrences of a key in the extra fields.
+fn take_text(map: &mut VdfMap, key: &str) -> Option<String> {
+    let text = match map.get(key)? {
+        VdfValue::String(s) => s.clone(),
+        VdfValue::Int32(n) => n.to_string(),
+        VdfValue::Uint64(n) => n.to_string(),
+        _ => return None,
+    };
+    map.remove(key);
+    Some(text)
+}
+
+impl LaunchEntry {
+    fn from_map(id: &str, map: &VdfMap) -> Self {
+        let mut extra = map.clone();
+        let mut entry = Self {
+            id: id.to_owned(),
+            executable: take_text(&mut extra, "executable").unwrap_or_default(),
+            arguments: take_text(&mut extra, "arguments"),
+            workingdir: take_text(&mut extra, "workingdir"),
+            description: take_text(&mut extra, "description"),
+            launch_type: take_text(&mut extra, "type"),
+            ..Self::default()
+        };
+        if let Some(config) = extra.get_mut("config").and_then(VdfValue::as_map_mut) {
+            let was_empty = config.is_empty();
+            entry.oslist = take_text(config, "oslist");
+            entry.osarch = take_text(config, "osarch");
+            entry.betakey = take_text(config, "betakey");
+            entry.ownsdlc = take_text(config, "ownsdlc");
+            if !was_empty && config.is_empty() {
+                extra.remove("config");
+            }
+        }
+        entry.extra_fields = extra;
+        entry
+    }
+
+    fn to_map(&self, original: Option<&VdfMap>) -> Result<VdfMap, CoreError> {
+        // Reuse the original layout for ordinary edits, including integer-valued
+        // filters and unknown keys interleaved with modeled fields.
+        let previous = original.map(|m| Self::from_map(&self.id, m));
+        let same_extras = previous
+            .as_ref()
+            .is_some_and(|p| p.extra_fields == self.extra_fields);
+        let mut map = original
+            .filter(|_| same_extras)
+            .unwrap_or(&self.extra_fields)
+            .clone();
+        let empty = Self::default();
+        let old = previous.as_ref().filter(|_| same_extras).unwrap_or(&empty);
+        let fields = [
+            (
+                "executable",
+                Some(&self.executable),
+                same_extras.then_some(&old.executable),
+            ),
+            ("arguments", self.arguments.as_ref(), old.arguments.as_ref()),
+            (
+                "workingdir",
+                self.workingdir.as_ref(),
+                old.workingdir.as_ref(),
+            ),
+            (
+                "description",
+                self.description.as_ref(),
+                old.description.as_ref(),
+            ),
+            ("type", self.launch_type.as_ref(), old.launch_type.as_ref()),
+        ];
+        for (key, value, before) in fields {
+            update_field(&mut map, &[key], value, before)?;
+        }
+        for (key, value, before) in [
+            ("oslist", &self.oslist, &old.oslist),
+            ("osarch", &self.osarch, &old.osarch),
+            ("betakey", &self.betakey, &old.betakey),
+            ("ownsdlc", &self.ownsdlc, &old.ownsdlc),
+        ] {
+            update_field(&mut map, &["config", key], value.as_ref(), before.as_ref())?;
+        }
+        if self.extra_fields.get("config").is_none()
+            && map
+                .get("config")
+                .and_then(VdfValue::as_map)
+                .is_some_and(VdfMap::is_empty)
+        {
+            map.remove("config");
+        }
+        Ok(map)
+    }
+}
+
+fn update_field(
+    map: &mut VdfMap,
+    path: &[&str],
+    value: Option<&String>,
+    before: Option<&String>,
+) -> Result<(), CoreError> {
+    if value != before {
+        if let Some(value) = value {
+            map.set_path(path, VdfValue::String(value.clone()))?;
+        } else {
+            map.remove_path(path);
+        }
+    }
+    Ok(())
+}
+
+pub fn extract_launch_entries(vdf: &VdfMap) -> Vec<LaunchEntry> {
+    let Some(launch) = vdf.get_path(LAUNCH_PATH).and_then(VdfValue::as_map) else {
+        return Vec::new();
+    };
+    launch
+        .entries()
+        .iter()
+        .filter_map(|(id, item)| Some(LaunchEntry::from_map(id, item.as_map()?)))
+        .collect()
+}
+
+pub fn apply_launch_entries(vdf: &mut VdfMap, entries: &[LaunchEntry]) -> Result<(), CoreError> {
+    let existing = vdf.get_path(LAUNCH_PATH).and_then(VdfValue::as_map);
+    let mut launch = VdfMap::new();
+    for entry in entries {
+        let original = existing
+            .and_then(|m| m.get(&entry.id))
+            .and_then(VdfValue::as_map);
+        let map = entry.to_map(original)?;
+        launch
+            .entries_mut()
+            .push((entry.id.clone(), VdfValue::Map(map)));
+    }
+    vdf.set_path(LAUNCH_PATH, VdfValue::Map(launch))?;
+    Ok(())
+}

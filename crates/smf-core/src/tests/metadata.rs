@@ -1,0 +1,153 @@
+use smf_vdf::{VdfMap, VdfValue};
+
+use super::text;
+use crate::{
+    AppMetadataView, LaunchEntry, apply_launch_entries, extract_launch_entries, extract_metadata,
+};
+
+#[test]
+fn common_fields_dates_and_company_fallbacks() {
+    let mut vdf = VdfMap::new();
+    for (key, value) in [
+        ("name", "Test Game"),
+        ("sort_as", "Game"),
+        ("type", "game"),
+        ("developer", "fallback"),
+        ("oslist", "linux,windows"),
+        ("original_release_date", "901"),
+        ("icon", "image"),
+    ] {
+        vdf.set_path(&["appinfo", "common", key], text(value))
+            .unwrap();
+    }
+    vdf.set_path(
+        &["appinfo", "common", "steam_release_date"],
+        VdfValue::Int32(1234),
+    )
+    .unwrap();
+    for (key, value) in [("type", "publisher"), ("name", "Publisher")] {
+        vdf.set_path(
+            &["appinfo", "common", "associations", "0", key],
+            text(value),
+        )
+        .unwrap();
+    }
+    vdf.set_path(&["appinfo", "extended", "developer"], text("Studio"))
+        .unwrap();
+    vdf.set_path(&["appinfo", "config", "installdir"], text("Games"))
+        .unwrap();
+    assert_eq!(
+        extract_metadata(1, &vdf),
+        AppMetadataView {
+            appid: 1,
+            name: Some("Test Game".into()),
+            sort_as: Some("Game".into()),
+            app_type: Some("game".into()),
+            developer: Some("Studio".into()),
+            publisher: Some("Publisher".into()),
+            oslist: Some("linux,windows".into()),
+            steam_release_date: Some(1234),
+            original_release_date: Some(901),
+            installdir: Some("Games".into()),
+            icon: Some("image".into()),
+            launch_entries: Vec::new(),
+        }
+    );
+    vdf.remove_path(&["appinfo", "extended"]);
+    assert_eq!(
+        extract_metadata(1, &vdf).developer.as_deref(),
+        Some("fallback")
+    );
+}
+
+#[test]
+fn launch_edits_preserve_nested_unknowns_duplicate_keys_and_unedited_types() {
+    let mut raw = VdfMap::new();
+    raw.set("description", text("Start"));
+    raw.set("executable", text("game.bin"));
+    raw.set("realm", VdfValue::Int32(1));
+    raw.entries_mut()
+        .push(("realm".into(), VdfValue::RawString(vec![255])));
+    raw.set_path(&["description_loc", "de"], VdfValue::WideString(vec![123]))
+        .unwrap();
+    raw.set("type", text("default"));
+    raw.set("arguments", text("-x"));
+    raw.set("workingdir", text("bin"));
+    raw.set_path(&["config", "oslist"], text("linux")).unwrap();
+    raw.set_path(&["config", "future"], VdfValue::Color([1, 2, 3, 4]))
+        .unwrap();
+    raw.set_path(&["config", "osarch"], text("64")).unwrap();
+    raw.set_path(&["config", "ownsdlc"], VdfValue::Int32(99))
+        .unwrap();
+    raw.set_path(&["config", "betakey"], text("beta")).unwrap();
+    let path = &["appinfo", "config", "launch", "7"];
+    let mut vdf = VdfMap::new();
+    vdf.set_path(path, VdfValue::Map(raw.clone())).unwrap();
+    let original = vdf.clone();
+    let mut entries = extract_metadata(7, &vdf).launch_entries;
+    let mut extras = VdfMap::new();
+    extras.set("realm", VdfValue::Int32(1));
+    extras
+        .entries_mut()
+        .push(("realm".into(), VdfValue::RawString(vec![255])));
+    extras
+        .set_path(&["description_loc", "de"], VdfValue::WideString(vec![123]))
+        .unwrap();
+    extras
+        .set_path(&["config", "future"], VdfValue::Color([1, 2, 3, 4]))
+        .unwrap();
+    assert_eq!(
+        entries,
+        [LaunchEntry {
+            id: "7".into(),
+            executable: "game.bin".into(),
+            arguments: Some("-x".into()),
+            workingdir: Some("bin".into()),
+            description: Some("Start".into()),
+            launch_type: Some("default".into()),
+            oslist: Some("linux".into()),
+            osarch: Some("64".into()),
+            betakey: Some("beta".into()),
+            ownsdlc: Some("99".into()),
+            extra_fields: extras,
+        }]
+    );
+    apply_launch_entries(&mut vdf, &entries).unwrap();
+    assert_eq!(vdf, original);
+    entries[0].arguments = None;
+    entries[0].executable = "start.bin".into();
+    entries[0].oslist = Some("windows".into());
+    entries[0].betakey = None;
+    apply_launch_entries(&mut vdf, &entries).unwrap();
+    raw.remove("arguments");
+    raw.set("executable", text("start.bin"));
+    raw.set_path(&["config", "oslist"], text("windows"))
+        .unwrap();
+    raw.remove_path(&["config", "betakey"]);
+    assert_eq!(vdf.get_path(path), Some(&VdfValue::Map(raw)));
+    assert_eq!(extract_launch_entries(&vdf), entries);
+}
+
+#[test]
+fn menu_replacement_keeps_requested_order_and_removes_omitted_items() {
+    let mut vdf = VdfMap::new();
+    let mut entries = ["5", "1"].map(|id| LaunchEntry {
+        id: id.into(),
+        executable: format!("run{id}"),
+        oslist: Some("linux".into()),
+        ..LaunchEntry::default()
+    });
+    entries[0]
+        .extra_fields
+        .set_path(&["config", "custom"], text("x"))
+        .unwrap();
+    apply_launch_entries(&mut vdf, &entries).unwrap();
+    assert_eq!(extract_launch_entries(&vdf), entries);
+    entries[1].oslist = None;
+    apply_launch_entries(&mut vdf, &entries[1..]).unwrap();
+    assert_eq!(extract_launch_entries(&vdf), entries[1..]);
+    assert!(
+        vdf.get_path(&["appinfo", "config", "launch", "1", "config"])
+            .is_none()
+    );
+}
