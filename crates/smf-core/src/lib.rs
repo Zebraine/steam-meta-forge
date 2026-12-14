@@ -29,7 +29,9 @@ pub use backup::{
     BackupManifest, BackupMonolithicRecord, BackupShardRecord, RestoreReport, create_backup,
     create_monolithic_backup, list_backups, restore_backup, restore_backup_to_store,
 };
-pub use catalog::{AppCatalog, AppCatalogEntry, CatalogFilter, CatalogSort, PatchState};
+pub use catalog::{
+    AppCatalog, AppCatalogEntry, AppDlcInfo, CatalogFilter, CatalogSort, PatchState,
+};
 pub use diff::{
     AppPlan, ApplyPlan, FieldChange, ShardPlan, diff_vdf, plan_apply, plan_apply_store,
 };

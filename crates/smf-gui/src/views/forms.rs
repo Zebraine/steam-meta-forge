@@ -10,14 +10,16 @@ use gpui_kit::{
     },
     *,
 };
-use smf_core::{AppDetail, LaunchEntry, PatchSet};
+use smf_core::{AppDetail, AppDlcInfo, LaunchEntry, PatchSet};
 
 use super::LibraryBrowser;
 use crate::i18n::Strings;
 use crate::{
     editor::{
-        MetadataDraft, MetadataField, OS_LIST, RawValueType, commit_oslist_input, launch_values,
-        parse_oslist_tokens, remove_oslist_token, toggle_oslist_token, validate_localized_addition,
+        MetadataDraft, MetadataField, OS_LIST, OWNS_DLC, RawValueType, commit_dlc_input,
+        commit_oslist_input, launch_values, parse_dlc_tokens, parse_oslist_tokens,
+        remove_dlc_token, remove_oslist_token, toggle_dlc_token, toggle_oslist_token,
+        validate_localized_addition,
     },
     state::DetailTab,
     theme::ThemePalette,
@@ -276,59 +278,95 @@ pub(super) struct LaunchForm {
     pub fields: [TextField; 10],
     pub oslist_tokens: Vec<String>,
     pub oslist_dirty: bool,
-    _oslist_events: Subscription,
+    pub ownsdlc_tokens: Vec<String>,
+    pub ownsdlc_dirty: bool,
+    pub available_dlcs: Vec<AppDlcInfo>,
+    _token_events: [Subscription; 2],
 }
 
-pub(super) enum OsListEdit {
+pub(super) enum TokenEdit<'a> {
     Commit,
-    Toggle(&'static str),
+    Toggle(&'a str),
     Clear,
     Remove(usize),
 }
 
-fn oslist_placeholder(s: &Strings, tokens: &[String]) -> &'static str {
-    if tokens.is_empty() {
-        s.all_platforms
-    } else {
-        ""
+impl TokenEdit<'_> {
+    fn apply(&self, field: usize, tokens: &mut Vec<String>, draft: &str) {
+        match *self {
+            Self::Remove(index) if field == OS_LIST => remove_oslist_token(tokens, index),
+            Self::Remove(index) => remove_dlc_token(tokens, index),
+            Self::Clear => tokens.clear(),
+            Self::Commit | Self::Toggle(_) if field == OS_LIST => {
+                commit_oslist_input(tokens, draft);
+                if let Self::Toggle(value) = self {
+                    toggle_oslist_token(tokens, value);
+                }
+            }
+            Self::Commit | Self::Toggle(_) => {
+                commit_dlc_input(tokens, draft);
+                if let Self::Toggle(value) = self {
+                    toggle_dlc_token(tokens, value);
+                }
+            }
+        }
     }
+}
+
+fn token_placeholder(tokens: &[String], empty: &'static str) -> &'static str {
+    if tokens.is_empty() { empty } else { "" }
 }
 
 impl LaunchForm {
     pub fn new(
         index: Option<usize>,
         original: LaunchEntry,
+        available_dlcs: Vec<AppDlcInfo>,
         s: &Strings,
         window: &mut Window,
         cx: &mut Context<LibraryBrowser>,
     ) -> Self {
         let values = launch_values(&original);
         let oslist_tokens = parse_oslist_tokens(values[OS_LIST]);
+        let ownsdlc_tokens = parse_dlc_tokens(values[OWNS_DLC]);
         let fields = std::array::from_fn(|i| {
-            if i == OS_LIST {
-                TextField::new("", oslist_placeholder(s, &oslist_tokens), window, cx)
-            } else {
-                TextField::new(values[i], "", window, cx)
-            }
+            let (value, hint) = match i {
+                OS_LIST => ("", token_placeholder(&oslist_tokens, s.all_platforms)),
+                OWNS_DLC => ("", token_placeholder(&ownsdlc_tokens, s.no_dlc_required)),
+                _ => (values[i], ""),
+            };
+            TextField::new(value, hint, window, cx)
         });
-        let events = cx.subscribe_in(
-            &fields[OS_LIST].input,
-            window,
-            |view, input, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. })
-                    || matches!(event, InputEvent::Change) && input.read(cx).value().contains(',')
-                {
-                    view.edit_oslist(input.entity_id(), OsListEdit::Commit, window, cx);
-                }
-            },
-        );
+        let events = [OS_LIST, OWNS_DLC].map(|field| {
+            cx.subscribe_in(
+                &fields[field].input,
+                window,
+                move |view, input, event, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. })
+                        || matches!(event, InputEvent::Change)
+                            && input.read(cx).value().contains(',')
+                    {
+                        view.edit_launch_tokens(
+                            field,
+                            input.entity_id(),
+                            TokenEdit::Commit,
+                            window,
+                            cx,
+                        );
+                    }
+                },
+            )
+        });
         Self {
             index,
             original,
             fields,
             oslist_tokens,
             oslist_dirty: false,
-            _oslist_events: events,
+            ownsdlc_tokens,
+            ownsdlc_dirty: false,
+            available_dlcs,
+            _token_events: events,
         }
     }
 }
@@ -402,45 +440,53 @@ impl Editors {
         if let Some(form) = &self.launch {
             hint(
                 &form.fields[OS_LIST],
-                oslist_placeholder(s, &form.oslist_tokens),
+                token_placeholder(&form.oslist_tokens, s.all_platforms),
+            );
+            hint(
+                &form.fields[OWNS_DLC],
+                token_placeholder(&form.ownsdlc_tokens, s.no_dlc_required),
             );
         }
     }
 }
 
 impl LibraryBrowser {
-    pub(super) fn edit_oslist(
+    pub(super) fn edit_launch_tokens(
         &mut self,
+        field: usize,
         input_id: EntityId,
-        edit: OsListEdit,
+        edit: TokenEdit<'_>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(form) = &mut self.editors.launch else {
             return;
         };
-        let field = &mut form.fields[OS_LIST];
-        if field.input.entity_id() != input_id {
+        let text_field = &mut form.fields[field];
+        if text_field.input.entity_id() != input_id {
             return;
         }
-        let tokens = &mut form.oslist_tokens;
-        match edit {
-            OsListEdit::Remove(index) => remove_oslist_token(tokens, index),
-            OsListEdit::Clear => tokens.clear(),
-            OsListEdit::Commit | OsListEdit::Toggle(_) => {
-                commit_oslist_input(tokens, &field.value(cx));
-                if let OsListEdit::Toggle(value) = edit {
-                    toggle_oslist_token(tokens, value);
-                }
-            }
-        }
+        let (tokens, dirty, empty) = match field {
+            OS_LIST => (
+                &mut form.oslist_tokens,
+                &mut form.oslist_dirty,
+                self.strings.all_platforms,
+            ),
+            OWNS_DLC => (
+                &mut form.ownsdlc_tokens,
+                &mut form.ownsdlc_dirty,
+                self.strings.no_dlc_required,
+            ),
+            _ => return,
+        };
+        edit.apply(field, tokens, &text_field.value(cx));
         // Closing a capsule leaves any partially typed token in place.
-        if !matches!(edit, OsListEdit::Remove(_)) {
-            field.set_value(String::new(), window, cx);
+        if !matches!(edit, TokenEdit::Remove(_)) {
+            text_field.set_value(String::new(), window, cx);
         }
-        form.oslist_dirty = true;
-        let hint = oslist_placeholder(self.strings, tokens);
-        field
+        *dirty = true;
+        let hint = token_placeholder(tokens, empty);
+        text_field
             .input
             .update(cx, |input, cx| input.set_placeholder(hint, window, cx));
         self.editors.feedback = None;
@@ -516,5 +562,26 @@ impl LibraryBrowser {
         }
         self.editors.feedback = Some(result);
         success
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TokenEdit;
+    use crate::editor::{OWNS_DLC, parse_dlc_tokens};
+
+    #[test]
+    fn dlc_picker_commits_drafts_before_toggling_but_not_on_remove_or_clear() {
+        let mut tokens = parse_dlc_tokens("42");
+        TokenEdit::Toggle("87").apply(OWNS_DLC, &mut tokens, " 12,42 ");
+        assert_eq!(tokens, ["42", "12", "87"]);
+        TokenEdit::Toggle("9").apply(OWNS_DLC, &mut tokens, "9");
+        assert_eq!(tokens, ["42", "12", "87"]);
+        TokenEdit::Remove(1).apply(OWNS_DLC, &mut tokens, "3");
+        assert_eq!(tokens, ["42", "87"]);
+        TokenEdit::Commit.apply(OWNS_DLC, &mut tokens, "3,");
+        assert_eq!(tokens, ["42", "87", "3"]);
+        TokenEdit::Clear.apply(OWNS_DLC, &mut tokens, "4");
+        assert!(tokens.is_empty());
     }
 }

@@ -333,6 +333,7 @@ pub fn current_steam_platform() -> &'static str {
 }
 
 pub const OS_LIST: usize = 6;
+pub const OWNS_DLC: usize = 9;
 pub const OS_OPTIONS: [(&str, &str); 3] = [
     ("windows", "Windows"),
     ("linux", "Linux"),
@@ -387,6 +388,58 @@ pub fn oslist_display_label(token: &str) -> &str {
         .into_iter()
         .find(|(value, _)| value.eq_ignore_ascii_case(token))
         .map_or(token, |(_, label)| label)
+}
+
+pub fn parse_dlc_tokens(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    commit_dlc_input(&mut tokens, raw);
+    tokens
+}
+
+pub fn dlc_contains(tokens: &[String], appid: &str) -> bool {
+    tokens.iter().any(|token| token == appid)
+}
+
+pub fn toggle_dlc_token(tokens: &mut Vec<String>, appid: &str) {
+    let appid = appid.trim();
+    if let Some(index) = tokens.iter().position(|token| token == appid) {
+        tokens.remove(index);
+    } else if !appid.is_empty() {
+        tokens.push(appid.to_owned());
+    }
+}
+
+pub fn commit_dlc_input(tokens: &mut Vec<String>, draft: &str) {
+    for token in draft.split(',').map(str::trim) {
+        if !token.is_empty() && !dlc_contains(tokens, token) {
+            tokens.push(token.to_owned());
+        }
+    }
+}
+
+pub fn remove_dlc_token(tokens: &mut Vec<String>, index: usize) {
+    if index < tokens.len() {
+        tokens.remove(index);
+    }
+}
+
+pub fn serialize_dlc_tokens(tokens: &[String], draft: &str) -> String {
+    let mut seen = HashSet::new();
+    tokens
+        .iter()
+        .map(String::as_str)
+        .chain(draft.split(','))
+        .map(str::trim)
+        .filter(|&token| !token.is_empty() && seen.insert(token))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+pub fn dlc_capsule_label(token: &str, name: Option<&str>) -> String {
+    match name {
+        Some(name) if !name.is_empty() => format!("{token} · {name}"),
+        _ => token.to_owned(),
+    }
 }
 
 fn matches_platform(oslist: Option<&str>, target_os: &str) -> bool {
@@ -523,6 +576,8 @@ pub fn launch_from_values(
     values: [String; 10],
     oslist_tokens: &[String],
     oslist_dirty: bool,
+    ownsdlc_tokens: &[String],
+    ownsdlc_dirty: bool,
 ) -> LaunchEntry {
     fn optional(original: &Option<String>, value: String) -> Option<String> {
         // Do not collapse an existing explicit empty string to an absent key.
@@ -538,7 +593,7 @@ pub fn launch_from_values(
         os_draft,
         arch,
         beta,
-        dlc,
+        dlc_draft,
     ] = values;
     LaunchEntry {
         id,
@@ -555,7 +610,14 @@ pub fn launch_from_values(
         },
         osarch: optional(&original.osarch, arch),
         betakey: optional(&original.betakey, beta),
-        ownsdlc: optional(&original.ownsdlc, dlc),
+        ownsdlc: if !ownsdlc_dirty && dlc_draft.trim().is_empty() {
+            original.ownsdlc.clone()
+        } else {
+            optional(
+                &original.ownsdlc,
+                serialize_dlc_tokens(ownsdlc_tokens, &dlc_draft),
+            )
+        },
         extra_fields: original.extra_fields.clone(),
     }
 }

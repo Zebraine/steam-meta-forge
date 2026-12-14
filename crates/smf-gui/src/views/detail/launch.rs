@@ -5,6 +5,7 @@ use gpui_kit::{
         h_flex,
         input::Input,
         menu::{DropdownMenu, PopupMenuItem},
+        tooltip::Tooltip,
         v_flex,
     },
     prelude::FluentBuilder,
@@ -14,14 +15,15 @@ use smf_core::{AppDetail, LaunchEntry, PatchOp};
 
 use crate::{
     editor::{
-        OS_LIST, current_steam_platform, editable_metadata, format_launch_picked_path,
-        launch_from_values, launch_game_dir, launch_rows, launch_values, move_launch_entry,
-        next_launch_id, oslist_contains, oslist_display_label, remove_launch_entry,
-        revert_launch_entries, save_launch_entries, upsert_launch_entry,
+        OS_LIST, OWNS_DLC, current_steam_platform, dlc_capsule_label, dlc_contains,
+        editable_metadata, format_launch_picked_path, launch_from_values, launch_game_dir,
+        launch_rows, launch_values, move_launch_entry, next_launch_id, oslist_contains,
+        oslist_display_label, remove_launch_entry, revert_launch_entries, save_launch_entries,
+        upsert_launch_entry,
     },
     views::{
         LibraryBrowser,
-        forms::{LaunchForm, OsListEdit, button, labeled_input},
+        forms::{LaunchForm, TokenEdit, button, labeled_input},
         icon, prompt_path,
     },
 };
@@ -52,7 +54,20 @@ impl LibraryBrowser {
                     }
                 }
             };
-            self.editors.launch = Some(LaunchForm::new(index, entry, self.strings, window, cx));
+            let dlcs = self
+                .state
+                .library
+                .as_ref()
+                .map(|library| library.catalog.dlcs_for_app(detail.appid))
+                .unwrap_or_default();
+            self.editors.launch = Some(LaunchForm::new(
+                index,
+                entry,
+                dlcs,
+                self.strings,
+                window,
+                cx,
+            ));
         }
         cx.notify();
     }
@@ -82,6 +97,8 @@ impl LibraryBrowser {
             form.fields.each_ref().map(|f| f.value(cx)),
             &form.oslist_tokens,
             form.oslist_dirty,
+            &form.ownsdlc_tokens,
+            form.ownsdlc_dirty,
         );
         let s = self.strings;
         self.update_launch(cx, |entries| upsert_launch_entry(s, entries, index, entry));
@@ -146,6 +163,30 @@ impl LibraryBrowser {
         .detach();
     }
 
+    fn select_launch_option(
+        &mut self,
+        field: usize,
+        input_id: EntityId,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(field, OS_LIST | OWNS_DLC) {
+            let edit = if value.is_empty() {
+                TokenEdit::Clear
+            } else {
+                TokenEdit::Toggle(value)
+            };
+            self.edit_launch_tokens(field, input_id, edit, window, cx);
+        } else if let Some(form) = &mut self.editors.launch
+            && form.fields[field].input_state().entity_id() == input_id
+        {
+            form.fields[field].set_value(value.into(), window, cx);
+            self.editors.feedback = None;
+            cx.notify();
+        }
+    }
+
     fn launch_field_action(
         &self,
         form: &LaunchForm,
@@ -173,19 +214,29 @@ impl LibraryBrowser {
                     .into_any_element(),
             );
         }
-        if s.launch_presets(field).len() == 0 {
+        if field != OWNS_DLC && s.launch_presets(field).len() == 0 {
             return None;
         }
+        let dropdown = trigger().icon(IconName::ChevronDown);
+        if field == OWNS_DLC && form.available_dlcs.is_empty() && form.ownsdlc_tokens.is_empty() {
+            return Some(
+                div()
+                    .id(("no-dlcs", input_id))
+                    .tooltip(move |window, cx| Tooltip::new(s.no_dlcs_found).build(window, cx))
+                    .child(dropdown.disabled(true).accessibility_label(s.no_dlcs_found))
+                    .into_any_element(),
+            );
+        }
+        let hint = if field == OWNS_DLC {
+            s.select_dlcs
+        } else {
+            s.choose_preset
+        };
         let view = cx.weak_entity();
         Some(
-            trigger()
-                .icon(IconName::ChevronDown)
-                .tooltip(s.choose_preset)
-                .accessibility_label(format!(
-                    "{} · {}",
-                    s.launch_labels()[field],
-                    s.choose_preset
-                ))
+            dropdown
+                .tooltip(hint)
+                .accessibility_label(format!("{} · {hint}", s.launch_labels()[field]))
                 .dropdown_menu(move |mut menu, _, cx| {
                     let Some(browser) = view.upgrade() else {
                         return menu;
@@ -195,35 +246,39 @@ impl LibraryBrowser {
                     };
                     let current = form.fields[field].input_state().read(cx).value();
                     menu = menu.scrollable(true).max_h(px(340.));
-                    for (value, label) in s.launch_presets(field) {
+                    let choice = |value: SharedString, label: SharedString| {
                         let view = view.clone();
                         let selected = match field {
                             OS_LIST if value.is_empty() => {
                                 form.oslist_tokens.is_empty() && current.trim().is_empty()
                             }
-                            OS_LIST => oslist_contains(&form.oslist_tokens, value),
-                            _ => current.as_str() == value,
+                            OS_LIST => oslist_contains(&form.oslist_tokens, &value),
+                            OWNS_DLC if value.is_empty() => {
+                                form.ownsdlc_tokens.is_empty() && current.trim().is_empty()
+                            }
+                            OWNS_DLC => dlc_contains(&form.ownsdlc_tokens, &value),
+                            _ => current == value,
                         };
-                        menu = menu.item(PopupMenuItem::new(label).checked(selected).on_click(
+                        PopupMenuItem::new(label).checked(selected).on_click(
                             move |_, window, cx| {
                                 _ = view.update(cx, |view, cx| {
-                                    if field == OS_LIST {
-                                        let edit = if value.is_empty() {
-                                            OsListEdit::Clear
-                                        } else {
-                                            OsListEdit::Toggle(value)
-                                        };
-                                        view.edit_oslist(input_id, edit, window, cx);
-                                    } else if let Some(form) = &mut view.editors.launch
-                                        && form.fields[field].input_state().entity_id() == input_id
-                                    {
-                                        form.fields[field].set_value(value.into(), window, cx);
-                                        view.editors.feedback = None;
-                                        cx.notify();
-                                    }
+                                    view.select_launch_option(field, input_id, &value, window, cx);
                                 });
                             },
-                        ));
+                        )
+                    };
+                    if field == OWNS_DLC {
+                        for dlc in &form.available_dlcs {
+                            menu = menu.item(choice(
+                                dlc.appid.to_string().into(),
+                                s.dlc_option_label(dlc).into(),
+                            ));
+                        }
+                        menu = menu.item(choice("".into(), s.clear_dlcs.into()));
+                    } else {
+                        for (value, label) in s.launch_presets(field) {
+                            menu = menu.item(choice(value.into(), label.into()));
+                        }
                     }
                     menu
                 })
@@ -232,21 +287,42 @@ impl LibraryBrowser {
         )
     }
 
-    fn oslist_input(&self, form: &LaunchForm, cx: &Context<Self>) -> Div {
+    fn token_input(&self, form: &LaunchForm, field: usize, cx: &Context<Self>) -> Div {
         let p = self.palette;
         let s = self.strings;
-        let input = form.fields[OS_LIST].input_state();
+        let input = form.fields[field].input_state();
         let input_id = input.entity_id();
-        let pills = form.oslist_tokens.iter().enumerate().map(|(index, token)| {
-            let label = oslist_display_label(token);
-            let remove = Button::new(("remove-os", index))
+        let (tokens, remove_id, label_id) = if field == OWNS_DLC {
+            (&form.ownsdlc_tokens, "remove-dlc", "dlc-label")
+        } else {
+            (&form.oslist_tokens, "remove-os", "os-label")
+        };
+        let pills = tokens.iter().enumerate().map(|(index, token)| {
+            let (label, tooltip) = if field == OWNS_DLC {
+                let dlc = self
+                    .state
+                    .library
+                    .as_ref()
+                    .and_then(|library| library.catalog.dlc_info(token.parse().ok()?));
+                let name = dlc
+                    .as_ref()
+                    .and_then(|dlc| dlc.display_name())
+                    .filter(|n| !n.is_empty());
+                (
+                    dlc_capsule_label(token, name),
+                    name.map(|name| format!("{name} ({token})")),
+                )
+            } else {
+                (oslist_display_label(token).to_owned(), None)
+            };
+            let remove = Button::new((remove_id, index))
                 .ghost()
                 .with_size(px(16.))
                 .icon(IconName::Close)
                 .tooltip(s.remove)
                 .accessibility_label(format!("{} · {label}", s.remove))
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    view.edit_oslist(input_id, OsListEdit::Remove(index), window, cx);
+                    view.edit_launch_tokens(field, input_id, TokenEdit::Remove(index), window, cx);
                 }));
             h_flex()
                 .items_center()
@@ -260,7 +336,18 @@ impl LibraryBrowser {
                 .border_color(p.accent.opacity(0.35))
                 .text_size(px(12.))
                 .text_color(p.text)
-                .child(div().min_w_0().truncate().child(label.to_owned()))
+                .child(
+                    div()
+                        .id((label_id, index))
+                        .min_w_0()
+                        .truncate()
+                        .child(label)
+                        .when_some(tooltip, |label, tooltip| {
+                            label.tooltip(move |window, cx| {
+                                Tooltip::new(tooltip.clone()).build(window, cx)
+                            })
+                        }),
+                )
                 .child(remove)
         });
         h_flex()
@@ -280,7 +367,7 @@ impl LibraryBrowser {
             .child(
                 div().flex_1().min_w(px(64.)).child(
                     Input::new(input)
-                        .aria_label(s.os_list)
+                        .aria_label(s.launch_labels()[field])
                         .appearance(false)
                         .small()
                         .p_0()
@@ -295,8 +382,8 @@ impl LibraryBrowser {
             EXECUTABLE => self.strings.executable_required,
             _ => self.strings.launch_labels()[field],
         };
-        let input = if field == OS_LIST {
-            self.oslist_input(form, cx)
+        let input = if matches!(field, OS_LIST | OWNS_DLC) {
+            self.token_input(form, field, cx)
         } else {
             form.fields[field].input(label, self.palette)
         };

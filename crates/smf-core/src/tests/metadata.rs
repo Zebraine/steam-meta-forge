@@ -145,6 +145,7 @@ fn common_fields_dates_and_company_fallbacks() {
             controller_support: Some("full".into()),
             release_state: Some("released".into()),
             parent_appid: Some(4000000000),
+            list_of_dlc: Vec::new(),
             localized_names: [
                 ("english".into(), "Test".into()),
                 ("schinese".into(), "测试".into())
@@ -163,6 +164,41 @@ fn common_fields_dates_and_company_fallbacks() {
         extract_metadata(1, &vdf).developer.as_deref(),
         Some("fallback")
     );
+}
+
+#[test]
+fn dlc_metadata_prefers_valid_common_parents_and_keeps_list_order() {
+    let mut vdf = VdfMap::new();
+    let parent = &["appinfo", "common", "parent"];
+    let fallback = &["appinfo", "extended", "dlcforappid"];
+    vdf.set_path(
+        &["appinfo", "extended", "listofdlc"],
+        text(" 91, 0, 4, , 091, -1, invalid, 4294967296, 4294967295, 4,"),
+    )
+    .unwrap();
+    vdf.set_path(fallback, VdfValue::Int32(55)).unwrap();
+    let metadata = extract_metadata(1, &vdf);
+    assert_eq!(metadata.list_of_dlc, [91, 4, u32::MAX]);
+    assert_eq!(metadata.parent_appid, Some(55));
+    for value in [VdfValue::Uint64(88), VdfValue::Int32(88), text(" 88 ")] {
+        vdf.set_path(parent, value).unwrap();
+        assert_eq!(extract_metadata(1, &vdf).parent_appid, Some(88));
+    }
+    for value in [
+        VdfValue::Int32(-1),
+        VdfValue::Uint64(u64::MAX),
+        text("0"),
+        text("invalid"),
+    ] {
+        vdf.set_path(parent, value).unwrap();
+        assert_eq!(extract_metadata(1, &vdf).parent_appid, Some(55));
+    }
+    for value in [text("77"), VdfValue::Uint64(77)] {
+        vdf.set_path(fallback, value).unwrap();
+        assert_eq!(extract_metadata(1, &vdf).parent_appid, Some(77));
+    }
+    vdf.set_path(fallback, VdfValue::Uint64(0)).unwrap();
+    assert_eq!(extract_metadata(1, &vdf).parent_appid, None);
 }
 
 #[test]

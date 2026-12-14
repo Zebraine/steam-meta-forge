@@ -5,8 +5,8 @@ use tempfile::{TempDir, tempdir};
 
 use super::{NAME, fixture, text};
 use crate::{
-    AppCatalog, CatalogFilter, CatalogSort, PatchSet, PatchState, PatchValue, SteamInstallation,
-    SteamLibraryIndex, V42Store, resolve_steam_installation,
+    AppCatalog, AppDlcInfo, CatalogFilter, CatalogSort, PatchSet, PatchState, PatchValue,
+    SteamInstallation, SteamLibraryIndex, V42Store, resolve_steam_installation,
 };
 
 pub(super) fn installation() -> (TempDir, SteamInstallation) {
@@ -203,13 +203,14 @@ fn filters_match_each_search_field_and_compose_with_stable_sorts() {
     }
 }
 
+fn shard_zero_ids() -> impl Iterator<Item = u32> {
+    (1..).filter(|&id| shard_index_for_app(id) == 0)
+}
+
 fn launch_catalog(apps: Vec<VdfMap>) -> AppCatalog {
     let temp = tempdir().unwrap();
     let store = V42Store::open(temp.path()).unwrap();
-    let ids: Vec<_> = (1..)
-        .filter(|&id| shard_index_for_app(id) == 0)
-        .take(apps.len())
-        .collect();
+    let ids: Vec<_> = shard_zero_ids().take(apps.len()).collect();
     let mut shard = Shard::from_bytes(&fixture(0, &ids)).unwrap();
     for (id, app) in ids.into_iter().zip(apps) {
         shard.set_app_vdf(id, app).unwrap();
@@ -224,6 +225,96 @@ fn named_app(kind: &str) -> VdfMap {
     app.set_path(&["appinfo", "common", "type"], text(kind))
         .unwrap();
     app
+}
+
+#[test]
+fn dlcs_merge_listed_and_inferred_children_and_resolve_cached_names() {
+    let mut ids = shard_zero_ids();
+    let [
+        parent,
+        localized,
+        fallback,
+        untyped,
+        listed,
+        overlap,
+        unrelated,
+    ] = std::array::from_fn(|_| ids.next().unwrap());
+    let mut game = named_app("Game");
+    game.set_path(
+        &["appinfo", "extended", "listofdlc"],
+        text(&format!("{listed}, {parent}, {overlap}, 87, {listed}")),
+    )
+    .unwrap();
+    let child = |kind: &str, id, extended| {
+        let mut app = if kind.is_empty() {
+            VdfMap::new()
+        } else {
+            named_app(kind)
+        };
+        let path = if extended {
+            ["appinfo", "extended", "dlcforappid"]
+        } else {
+            ["appinfo", "common", "parent"]
+        };
+        app.set_path(&path, VdfValue::Uint64(u64::from(id)))
+            .unwrap();
+        app
+    };
+    let mut dlc = child("dLc", parent, false);
+    dlc.set_path(
+        &["appinfo", "common", "name_localized", "english"],
+        text("Local"),
+    )
+    .unwrap();
+    let mut apps = vec![
+        game,
+        dlc,
+        child("DLC", parent, true),
+        child("", parent, true),
+        child("Music", parent, false),
+        child("DLC", parent, false),
+        child("DLC", 99, false),
+        child("", parent, false),
+        child("Tool", parent, true),
+    ];
+    for kind in ["Demo", "Config", "Beta", "Music"] {
+        apps.push(child(kind, parent, false));
+    }
+    let mut conflicting = child("", parent, false);
+    conflicting
+        .set_path(&["appinfo", "extended", "dlcforappid"], text("99"))
+        .unwrap();
+    apps.push(conflicting);
+    // The temporary store is gone by the time the catalog is queried.
+    let catalog = launch_catalog(apps);
+    assert_eq!(catalog.entries()[1].parent_appid, Some(parent));
+    assert_eq!(catalog.entries()[2].parent_appid, Some(parent));
+    let dlcs = catalog.dlcs_for_app(parent);
+    assert_eq!(
+        dlcs.iter().map(|dlc| dlc.appid).collect::<Vec<_>>(),
+        [87, localized, fallback, untyped, listed, overlap]
+    );
+    assert_eq!(
+        dlcs[0],
+        AppDlcInfo {
+            appid: 87,
+            name: None,
+            localized_name: None
+        }
+    );
+    assert_eq!(dlcs[1].name.as_deref(), Some("Title"));
+    assert_eq!(dlcs[1].display_name(), Some("Local"));
+    assert_eq!(dlcs[4].display_name(), Some("Title"));
+    assert_eq!(catalog.dlc_info(87), None);
+    assert_eq!(
+        catalog.dlc_info(unrelated).unwrap().display_name(),
+        Some("Title")
+    );
+    assert_eq!(
+        catalog.dlcs_for_app(99),
+        [catalog.dlc_info(unrelated).unwrap()]
+    );
+    assert!(catalog.dlcs_for_app(localized).is_empty());
 }
 
 #[test]

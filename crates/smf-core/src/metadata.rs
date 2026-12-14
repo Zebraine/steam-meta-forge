@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use smf_vdf::{VdfMap, VdfValue};
@@ -41,6 +41,7 @@ pub struct AppMetadataView {
     pub controller_support: Option<String>,
     pub release_state: Option<String>,
     pub parent_appid: Option<u32>,
+    pub list_of_dlc: Vec<u32>,
     pub launch_entries: Vec<LaunchEntry>,
 }
 
@@ -115,6 +116,47 @@ pub(crate) fn company<'a>(vdf: &'a VdfMap, role: &str) -> Option<&'a str> {
         .or_else(|| association_names(vdf, role).next())
 }
 
+fn app_id(value: &VdfValue) -> Option<u32> {
+    let id = match value {
+        VdfValue::Int32(id) => u32::try_from(*id).ok()?,
+        VdfValue::Uint64(id) => u32::try_from(*id).ok()?,
+        VdfValue::String(id) => id.trim().parse().ok()?,
+        _ => return None,
+    };
+    (id != 0).then_some(id)
+}
+
+pub(crate) struct DlcLinks {
+    pub parent_appid: Option<u32>,
+    pub dlc_for_appid: Option<u32>,
+    pub list_of_dlc: Vec<u32>,
+}
+
+pub(crate) fn dlc_links(vdf: &VdfMap) -> DlcLinks {
+    let extended = vdf
+        .get_path(&["appinfo", "extended"])
+        .and_then(VdfValue::as_map);
+    let dlc_for_appid = extended.and_then(|m| m.get("dlcforappid")).and_then(app_id);
+    let parent_appid = vdf
+        .get_path(&["appinfo", "common", "parent"])
+        .and_then(app_id)
+        .or(dlc_for_appid);
+    let mut seen = HashSet::new();
+    let list_of_dlc = extended
+        .and_then(|m| m.get("listofdlc"))
+        .and_then(VdfValue::as_str)
+        .into_iter()
+        .flat_map(|list| list.split(','))
+        .filter_map(|id| id.trim().parse::<u32>().ok())
+        .filter(|&id| id != 0 && seen.insert(id))
+        .collect();
+    DlcLinks {
+        parent_appid,
+        dlc_for_appid,
+        list_of_dlc,
+    }
+}
+
 pub fn extract_metadata(appid: u32, vdf: &VdfMap) -> AppMetadataView {
     let common = |key| vdf.get_path(&["appinfo", "common", key]);
     let text = |key| common(key)?.as_str().map(str::to_owned);
@@ -132,6 +174,7 @@ pub fn extract_metadata(appid: u32, vdf: &VdfMap) -> AppMetadataView {
             }
         }
     }
+    let links = dlc_links(vdf);
     AppMetadataView {
         appid,
         name: text("name"),
@@ -150,11 +193,8 @@ pub fn extract_metadata(appid: u32, vdf: &VdfMap) -> AppMetadataView {
         icon: text("icon"),
         controller_support: text("controller_support"),
         release_state: text("ReleaseState"),
-        parent_appid: common("parent").and_then(|value| match value {
-            VdfValue::Int32(id) => u32::try_from(*id).ok(),
-            VdfValue::String(id) => id.parse().ok(),
-            _ => None,
-        }),
+        parent_appid: links.parent_appid,
+        list_of_dlc: links.list_of_dlc,
         launch_entries: extract_launch_entries(vdf),
     }
 }

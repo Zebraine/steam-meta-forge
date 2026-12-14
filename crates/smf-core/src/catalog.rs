@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -10,7 +10,7 @@ use crate::{
     PatchSet, SteamLibraryIndex, V42Store, VdfMap, VdfValue,
     artwork::slot_change,
     icon_target_path,
-    metadata::{company, launch_maps},
+    metadata::{company, dlc_links, launch_maps},
     patch::patched_vdf,
     resolve_app_icon,
 };
@@ -26,6 +26,19 @@ pub enum PatchState {
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct AppDlcInfo {
+    pub appid: u32,
+    pub name: Option<String>,
+    pub localized_name: Option<String>,
+}
+
+impl AppDlcInfo {
+    pub fn display_name(&self) -> Option<&str> {
+        self.localized_name.as_deref().or(self.name.as_deref())
+    }
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct AppCatalogEntry {
     pub appid: u32,
     pub shard: Option<u8>,
@@ -33,6 +46,7 @@ pub struct AppCatalogEntry {
     pub localized_name: Option<String>,
     pub sort_as: Option<String>,
     pub app_type: Option<String>,
+    pub parent_appid: Option<u32>,
     pub has_launch_entries: bool,
     pub launchable: bool,
     pub developer: Option<String>,
@@ -125,6 +139,7 @@ pub struct CatalogFilter {
 pub struct AppCatalog {
     // AppID order is invariant. Sorting a filtered view never changes this vector.
     entries: Vec<AppCatalogEntry>,
+    dlcs_by_parent: BTreeMap<u32, BTreeSet<u32>>,
     launchable_count: usize,
     grid_dir: Option<PathBuf>,
     librarycache_dir: Option<PathBuf>,
@@ -157,6 +172,12 @@ impl AppCatalog {
     ) -> Result<Self, CoreError> {
         patches.validate()?;
         let mut entries = Vec::new();
+        let mut dlcs_by_parent = BTreeMap::<u32, BTreeSet<u32>>::new();
+        let mut add_dlc = |parent, dlc| {
+            if parent != dlc {
+                dlcs_by_parent.entry(parent).or_default().insert(dlc);
+            }
+        };
         store.for_each_app(|context, vdf| {
             let appid = context.info.appid;
             // Project only list fields. Full launch entries and artwork belong to detail.
@@ -164,6 +185,20 @@ impl AppCatalog {
                 .get_path(&["appinfo", "common"])
                 .and_then(VdfValue::as_map);
             let text = |key| common?.get(key)?.as_str();
+            let app_type = text("type");
+            let links = dlc_links(&vdf);
+            // A parent alone can also identify a demo, config or soundtrack.
+            if let Some(parent) = links.parent_appid
+                && match app_type {
+                    Some(kind) => kind.eq_ignore_ascii_case("dlc"),
+                    None => links.dlc_for_appid == Some(parent),
+                }
+            {
+                add_dlc(parent, appid);
+            }
+            for dlc in links.list_of_dlc {
+                add_dlc(appid, dlc);
+            }
             let names = common
                 .and_then(|m| m.get("name_localized"))
                 .and_then(VdfValue::as_map);
@@ -186,7 +221,8 @@ impl AppCatalog {
                 name: text("name").map(str::to_owned),
                 localized_name: localized_name.map(str::to_owned),
                 sort_as: text("sort_as").map(str::to_owned),
-                app_type: text("type").map(str::to_owned),
+                app_type: app_type.map(str::to_owned),
+                parent_appid: links.parent_appid,
                 has_launch_entries,
                 launchable: false,
                 developer: company(&vdf, "developer").map(str::to_owned),
@@ -214,6 +250,7 @@ impl AppCatalog {
         let launchable_count = entries.iter().filter(|e| e.launchable).count();
         let mut catalog = Self {
             entries,
+            dlcs_by_parent,
             launchable_count,
             grid_dir: None,
             librarycache_dir: librarycache_dir.map(Path::to_owned),
@@ -225,6 +262,34 @@ impl AppCatalog {
 
     pub fn entries(&self) -> &[AppCatalogEntry] {
         &self.entries
+    }
+
+    pub fn dlc_info(&self, appid: u32) -> Option<AppDlcInfo> {
+        let index = self
+            .entries
+            .binary_search_by_key(&appid, |e| e.appid)
+            .ok()?;
+        let entry = &self.entries[index];
+        Some(AppDlcInfo {
+            appid,
+            name: entry.name.clone(),
+            localized_name: entry.localized_name.clone(),
+        })
+    }
+
+    pub fn dlcs_for_app(&self, parent_appid: u32) -> Vec<AppDlcInfo> {
+        self.dlcs_by_parent
+            .get(&parent_appid)
+            .into_iter()
+            .flatten()
+            .map(|&appid| {
+                self.dlc_info(appid).unwrap_or(AppDlcInfo {
+                    appid,
+                    name: None,
+                    localized_name: None,
+                })
+            })
+            .collect()
     }
 
     pub fn launchable_count(&self) -> usize {

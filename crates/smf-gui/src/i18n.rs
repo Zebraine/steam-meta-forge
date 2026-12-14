@@ -1,5 +1,5 @@
 use crate::editor::{OS_LIST, OS_OPTIONS};
-use smf_core::{CoreError, SteamInstallKind, ThemeAppearance, ThemePreset, UiLanguage};
+use smf_core::{AppDlcInfo, CoreError, SteamInstallKind, ThemeAppearance, ThemePreset, UiLanguage};
 
 // Each entry produces a typed field for both languages. Missing translations
 // are compile errors, and views never need string keys or a global locale.
@@ -154,6 +154,13 @@ impl Strings {
             self.beta_key,
             self.owns_dlc,
         ]
+    }
+
+    pub fn dlc_option_label(&self, dlc: &AppDlcInfo) -> String {
+        match dlc.display_name() {
+            Some(name) if !name.is_empty() => format!("{name} ({})", dlc.appid),
+            _ => format!("{} {}", self.app, dlc.appid),
+        }
     }
 
     pub fn launch_presets(
@@ -448,7 +455,11 @@ strings! {
     all_platforms: "All platforms", "全部平台";
     arch: "OS Arch", "系统架构";
     beta_key: "BetaKey", "测试版密钥";
-    owns_dlc: "OwnsDLC", "已拥有的 DLC";
+    owns_dlc: "Owns DLC", "已拥有 DLC";
+    no_dlc_required: "No DLC required", "无需 DLC";
+    select_dlcs: "Select DLCs for this app", "选择此应用的 DLC";
+    no_dlcs_found: "No DLCs found for this app", "未找到此应用的 DLC";
+    clear_dlcs: "Clear (no DLC required)", "清空（无需 DLC）";
     save_entry: "Save Entry", "保存启动项";
     cancel: "Cancel", "取消";
     extra_fields: "Extra fields", "其他字段";
@@ -628,7 +639,33 @@ strings! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::editor::OWNS_DLC;
     use crate::workflow::ProfileAction;
+
+    #[test]
+    fn dlc_picker_localizes_labels_hints_and_unnamed_apps() {
+        let mut dlc = AppDlcInfo {
+            appid: 87,
+            name: None,
+            localized_name: None,
+        };
+        assert_eq!(EN.dlc_option_label(&dlc), "App 87");
+        assert_eq!(ZH.dlc_option_label(&dlc), "应用 87");
+        dlc.name = Some("Expansion".into());
+        assert_eq!(EN.dlc_option_label(&dlc), "Expansion (87)");
+        dlc.localized_name = Some("扩展包".into());
+        assert_eq!(ZH.dlc_option_label(&dlc), "扩展包 (87)");
+        assert_eq!(EN.launch_labels()[OWNS_DLC], "Owns DLC");
+        assert_eq!(ZH.launch_labels()[OWNS_DLC], "已拥有 DLC");
+        assert_eq!(EN.no_dlc_required, "No DLC required");
+        assert_eq!(ZH.no_dlc_required, "无需 DLC");
+        assert_eq!(EN.select_dlcs, "Select DLCs for this app");
+        assert_eq!(ZH.select_dlcs, "选择此应用的 DLC");
+        assert_eq!(EN.no_dlcs_found, "No DLCs found for this app");
+        assert_eq!(ZH.no_dlcs_found, "未找到此应用的 DLC");
+        assert_eq!(EN.clear_dlcs, "Clear (no DLC required)");
+        assert_eq!(ZH.clear_dlcs, "清空（无需 DLC）");
+    }
 
     #[test]
     fn launch_presets_keep_steam_values_and_localize_the_clear_actions() {

@@ -400,7 +400,7 @@ fn untouched_oslist_saves_verbatim_without_a_patch() {
         let tokens = parse_oslist_tokens(raw.unwrap_or_default());
         let mut values = launch_values(&original).map(String::from);
         values[OS_LIST].clear();
-        let saved = launch_from_values(&original, values, &tokens, false);
+        let saved = launch_from_values(&original, values, &tokens, false, &[], false);
         assert_eq!(saved, original);
 
         let mut patches = PatchSet::default();
@@ -421,12 +421,99 @@ fn oslist_save_includes_uncommitted_input_and_respects_clear() {
         let mut values = launch_values(&original).map(String::from);
         values[OS_LIST] = draft.into();
         values[1] = "other-game".into();
-        launch_from_values(&original, values, tokens, dirty).oslist
+        launch_from_values(&original, values, tokens, dirty, &[], false).oslist
     };
     let tokens = parse_oslist_tokens(original.oslist.as_deref().unwrap());
     assert_eq!(save(&tokens, "  ", false), original.oslist);
     assert_eq!(save(&tokens, " osx ", false).as_deref(), Some("Linux,osx"));
     assert_eq!(save(&tokens, "", true).as_deref(), Some("Linux"));
+    assert_eq!(save(&[], "", true), None);
+}
+
+#[test]
+fn dlc_tokens_preserve_first_seen_order_and_allow_custom_values() {
+    let mut tokens = parse_dlc_tokens(", 87,  204 , ,87, custom, ,");
+    assert_eq!(tokens, ["87", "204", "custom"]);
+    assert!(dlc_contains(&tokens, "204"));
+    assert!(!dlc_contains(&tokens, "20"));
+    assert!(parse_dlc_tokens(" , , ").is_empty());
+
+    toggle_dlc_token(&mut tokens, "87");
+    assert_eq!(tokens, ["204", "custom"]);
+    toggle_dlc_token(&mut tokens, "87");
+    remove_dlc_token(&mut tokens, 1);
+    remove_dlc_token(&mut tokens, 2);
+    assert_eq!(tokens, ["204", "87"]);
+    commit_dlc_input(&mut tokens, " 87, , 33, 33, 9 ,");
+    assert_eq!(tokens, ["204", "87", "33", "9"]);
+    assert_eq!(
+        serialize_dlc_tokens(&tokens, " 33, 8, 8, "),
+        "204,87,33,9,8"
+    );
+    assert_eq!(serialize_dlc_tokens(&tokens, ""), "204,87,33,9");
+    assert_eq!(serialize_dlc_tokens(&[], " , "), "");
+}
+
+#[test]
+fn dlc_capsules_include_only_available_names() {
+    assert_eq!(dlc_capsule_label("42", Some("扩展包")), "42 · 扩展包");
+    assert_eq!(dlc_capsule_label("42", Some("")), "42");
+    assert_eq!(dlc_capsule_label("custom", None), "custom");
+}
+
+#[test]
+fn untouched_ownsdlc_saves_verbatim_without_a_patch() {
+    for raw in [
+        None,
+        Some(""),
+        Some("  "),
+        Some("87"),
+        Some(" 12,  34, ,12,\tcustom, "),
+    ] {
+        let original = LaunchEntry {
+            ownsdlc: raw.map(String::from),
+            ..entry("0")
+        };
+        let mut values = launch_values(&original).map(String::from);
+        let tokens = parse_dlc_tokens(&values[OWNS_DLC]);
+        values[OWNS_DLC].clear();
+        let saved = launch_from_values(&original, values.clone(), &[], false, &tokens, false);
+        assert_eq!(saved, original);
+
+        let mut patches = PatchSet::default();
+        let mut app = detail(&patches);
+        app.metadata.launch_entries.push(original.clone());
+        save_launch_entries(&mut patches, &app, vec![saved]);
+        assert!(patches.apps.is_empty());
+
+        values[OWNS_DLC] = "  ".into();
+        let edited = launch_from_values(&original, values, &["linux".into()], true, &tokens, false);
+        assert_eq!(edited.oslist.as_deref(), Some("linux"));
+        assert_eq!(edited.ownsdlc, original.ownsdlc);
+    }
+}
+
+#[test]
+fn ownsdlc_save_includes_toggles_and_pending_drafts_and_respects_clear() {
+    let original = LaunchEntry {
+        ownsdlc: Some(" 87, 87, 2 ".into()),
+        oslist: Some(" Linux, LINUX ".into()),
+        ..entry("0")
+    };
+    let save = |tokens: &[String], draft: &str, dirty| {
+        let mut values = launch_values(&original).map(String::from);
+        values[OS_LIST].clear();
+        values[OWNS_DLC] = draft.into();
+        let saved = launch_from_values(&original, values, &[], false, tokens, dirty);
+        assert_eq!(saved.oslist, original.oslist);
+        saved.ownsdlc
+    };
+    let mut tokens = parse_dlc_tokens(original.ownsdlc.as_deref().unwrap());
+    assert_eq!(save(&tokens, " 3, 2 ", false).as_deref(), Some("87,2,3"));
+    toggle_dlc_token(&mut tokens, "87");
+    toggle_dlc_token(&mut tokens, "99");
+    assert_eq!(save(&tokens, "", true).as_deref(), Some("2,99"));
+    assert_eq!(save(&tokens, "7", true).as_deref(), Some("2,99,7"));
     assert_eq!(save(&[], "", true), None);
 }
 
@@ -570,7 +657,14 @@ fn launch_edits_preserve_unknown_fields_and_validate_before_replacing() {
         .unwrap();
     first.arguments = Some(String::new());
     assert_eq!(
-        launch_from_values(&first, launch_values(&first).map(String::from), &[], false),
+        launch_from_values(
+            &first,
+            launch_values(&first).map(String::from),
+            &[],
+            false,
+            &[],
+            false
+        ),
         first
     );
     let mut entries = vec![first.clone(), entry("2")];
