@@ -1,7 +1,10 @@
 use std::collections::BTreeSet;
 
 use crate::editor::RawValueType;
-use smf_core::{AppDetail, AppMetadataView, CatalogSort, VdfMap, VdfValue};
+use smf_core::{
+    AppDetail, AppInfoVersion, AppMetadataView, ApplyPlan, ApplyReport, BackupManifest,
+    CatalogSort, RestoreReport, VdfMap, VdfValue,
+};
 
 pub const SORTS: [(CatalogSort, &str); 4] = [
     (CatalogSort::NameAsc, "Name"),
@@ -25,7 +28,58 @@ pub fn app_ids(ids: &[u32]) -> String {
     }
 }
 
-pub fn shard_names(shards: &[u8]) -> String {
+pub fn version_label(version: AppInfoVersion) -> &'static str {
+    match version {
+        AppInfoVersion::V40 => "v40",
+        AppInfoVersion::V41 => "v41",
+        AppInfoVersion::V42 => "v42",
+        AppInfoVersion::Unknown(_) => "Unknown",
+    }
+}
+
+pub fn appinfo_filename(shard: Option<u8>) -> String {
+    shard.map_or_else(|| "appinfo.vdf".into(), smf_vdf::shard_filename)
+}
+
+pub fn apply_summary(plan: &ApplyPlan) -> String {
+    let apps = count(plan.total_changed_apps(), "app");
+    if plan.version == AppInfoVersion::V42 {
+        format!(
+            "{apps} across {}",
+            count(plan.total_changed_shards(), "shard")
+        )
+    } else {
+        format!("{apps} in appinfo.vdf")
+    }
+}
+
+pub fn backup_summary(backup: &BackupManifest) -> String {
+    match &backup.monolithic {
+        Some(record) => format!("appinfo.vdf ({})", version_label(record.version)),
+        None => count(backup.shards.len(), "shard"),
+    }
+}
+
+pub fn changed_files(report: &ApplyReport) -> String {
+    if report.touched_monolithic {
+        "Changed file  ·  appinfo.vdf".into()
+    } else {
+        format!("Changed shards  ·  {}", shard_names(&report.touched_shards))
+    }
+}
+
+pub fn restored_files(report: &RestoreReport) -> String {
+    if report.restored_monolithic {
+        "Restored  ·  appinfo.vdf".into()
+    } else {
+        format!(
+            "Restored shards  ·  {}",
+            shard_names(&report.restored_shards)
+        )
+    }
+}
+
+fn shard_names(shards: &[u8]) -> String {
     shards
         .iter()
         .copied()

@@ -1,23 +1,21 @@
-use std::{
-    io,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use smf_vdf::{VdfError, shard_index_for_app};
+use smf_vdf::{AppInfoStore, AppInfoVersion, shard_index_for_app};
 
 use crate::{
     AppArtwork, AppCatalog, AppMetadataView, AppPatch, ApplyOptions, ApplyPlan, ApplyReport,
     BackupManifest, CoreError, FieldChange, PatchSet, ProfileStore, RestoreReport,
-    SteamInstallation, SteamLibraryIndex, V42Store, VdfMap, apply_patches, diff_vdf,
-    extract_metadata, list_backups, patch::patched_vdf, plan_apply, resolve_app_artwork,
-    restore_backup,
+    SteamInstallation, SteamLibraryIndex, VdfMap, apply_patches_store, diff_vdf, extract_metadata,
+    list_backups, patch::patched_vdf, plan_apply_store, resolve_app_artwork,
+    restore_backup_to_store,
 };
 
 #[derive(Serialize, Clone, Debug)]
 pub struct AppDetail {
     pub appid: u32,
-    pub shard: u8,
+    pub shard: Option<u8>,
+    pub version: AppInfoVersion,
     pub metadata: AppMetadataView,
     pub effective_metadata: AppMetadataView,
     pub artwork: AppArtwork,
@@ -33,7 +31,7 @@ pub struct AppDetail {
 #[derive(Clone, Debug)]
 pub struct SmfWorkspace {
     pub installation: SteamInstallation,
-    pub store: V42Store,
+    pub store: AppInfoStore,
     pub library: SteamLibraryIndex,
     pub profiles: ProfileStore,
     pub backups_dir: PathBuf,
@@ -46,7 +44,7 @@ impl SmfWorkspace {
         config_root: impl AsRef<Path>,
         backups_dir: impl AsRef<Path>,
     ) -> Result<Self, CoreError> {
-        let store = V42Store::open(&installation.appinfo_dir)?;
+        let store = AppInfoStore::open(&installation.appinfo_path)?;
         let library = SteamLibraryIndex::load_optional_from_file(&installation.libraryfolders_vdf)?;
         let profiles = ProfileStore::open(config_root)?;
         let state = profiles.ensure_initialized()?;
@@ -68,7 +66,7 @@ impl SmfWorkspace {
     }
 
     pub fn load_catalog(&self, patches: &PatchSet) -> Result<AppCatalog, CoreError> {
-        AppCatalog::load(
+        AppCatalog::load_store(
             &self.store,
             patches,
             Some(&self.library),
@@ -83,11 +81,8 @@ impl SmfWorkspace {
         patches: &PatchSet,
     ) -> Result<Option<AppDetail>, CoreError> {
         patches.validate()?;
-        let raw_vdf = match self.store.load_app(appid) {
-            Ok(Some((_, vdf))) => vdf,
-            Ok(None) => return Ok(None),
-            Err(VdfError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
+        let Some((_, raw_vdf)) = self.store.load_app(appid)? else {
+            return Ok(None);
         };
         let patch = patches.apps.get(&appid);
         let updated = match patch {
@@ -112,7 +107,8 @@ impl SmfWorkspace {
         let folder = self.library.install_folder_for_app(appid);
         Ok(Some(AppDetail {
             appid,
-            shard: shard_index_for_app(appid),
+            shard: self.store.is_sharded().then(|| shard_index_for_app(appid)),
+            version: self.store.version(),
             metadata,
             effective_metadata,
             artwork,
@@ -127,7 +123,7 @@ impl SmfWorkspace {
     }
 
     pub fn plan_apply(&self, patches: &PatchSet) -> Result<ApplyPlan, CoreError> {
-        plan_apply(&self.store, patches)
+        plan_apply_store(&self.store, patches)
     }
 
     pub fn apply_patches(
@@ -135,7 +131,7 @@ impl SmfWorkspace {
         patches: &PatchSet,
         options: &ApplyOptions,
     ) -> Result<ApplyReport, CoreError> {
-        apply_patches(&self.store, patches, Some(&self.backups_dir), options)
+        apply_patches_store(&self.store, patches, Some(&self.backups_dir), options)
     }
 
     pub fn list_backups(&self) -> Result<Vec<BackupManifest>, CoreError> {
@@ -154,6 +150,6 @@ impl SmfWorkspace {
         if dir.is_symlink() {
             return Err(CoreError::InvalidBackupId(backup_id.to_owned()));
         }
-        restore_backup(&dir, &self.installation.appinfo_dir, force)
+        restore_backup_to_store(&dir, &self.store, force)
     }
 }

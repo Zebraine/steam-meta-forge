@@ -22,49 +22,72 @@ pub enum SteamInstallKind {
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct SteamInstallation {
     pub root: PathBuf,
+    pub appinfo_path: PathBuf,
+    pub appinfo_version: AppInfoVersion,
     pub appinfo_dir: PathBuf,
     pub libraryfolders_vdf: PathBuf,
     pub librarycache_dir: PathBuf,
     pub kind: SteamInstallKind,
 }
 
-impl SteamInstallation {
-    fn new(root: PathBuf, appinfo_dir: PathBuf, kind: SteamInstallKind) -> Self {
-        Self {
-            libraryfolders_vdf: root.join("steamapps/libraryfolders.vdf"),
-            librarycache_dir: root.join("appcache/librarycache"),
-            root,
-            appinfo_dir,
-            kind,
-        }
-    }
+pub(crate) fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
 }
 
-fn resolve_source(path: &Path) -> Result<PathBuf, CoreError> {
-    match detect_appinfo_source(path) {
-        Ok(AppInfoSource::V42ShardDir(dir)) => Ok(dir),
+fn resolve_source(path: &Path, kind: SteamInstallKind) -> Result<SteamInstallation, CoreError> {
+    // A saved override may still point to the old file after Steam migrates to shards.
+    let probe = if path.ends_with("appinfo.vdf") || path.ends_with("appcache/appinfo") {
+        parent_dir(path)
+    } else {
+        path
+    };
+    let (appinfo_path, appinfo_version) = match detect_appinfo_source(probe) {
+        Ok(AppInfoSource::V42ShardDir(dir)) => (dir, AppInfoVersion::V42),
         Ok(AppInfoSource::V42SingleShard(file)) => {
-            let parent = file.parent().unwrap_or(Path::new(""));
-            Ok(if parent.as_os_str().is_empty() {
-                PathBuf::from(".")
-            } else {
-                parent.to_owned()
-            })
+            (parent_dir(&file).to_owned(), AppInfoVersion::V42)
         }
-        Ok(AppInfoSource::V40Monolithic(_)) => Err(VdfError::UnsupportedVersion {
-            version: AppInfoVersion::V40,
-        }
-        .into()),
-        Ok(AppInfoSource::V41Monolithic(_)) => Err(VdfError::UnsupportedVersion {
-            version: AppInfoVersion::V41,
-        }
-        .into()),
-        Err(VdfError::SourceNotFound(_)) => Err(CoreError::SteamNotFound),
+        Ok(AppInfoSource::V40Monolithic(file)) => (file, AppInfoVersion::V40),
+        Ok(AppInfoSource::V41Monolithic(file)) => (file, AppInfoVersion::V41),
+        Err(VdfError::SourceNotFound(_)) => return Err(CoreError::SteamNotFound),
         Err(VdfError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            Err(CoreError::SteamNotFound)
+            return Err(CoreError::SteamNotFound);
         }
-        Err(e) => Err(e.into()),
+        Err(e) => return Err(e.into()),
+    };
+    let appinfo_dir = if appinfo_version == AppInfoVersion::V42 {
+        appinfo_path.clone()
+    } else {
+        parent_dir(&appinfo_path).to_owned()
+    };
+    // Expand short relative overrides only for root inference, preserving symlink spelling.
+    let mut root = if appinfo_dir.is_relative()
+        && !appinfo_dir.ends_with("appcache/appinfo")
+        && !appinfo_dir.ends_with("appcache")
+    {
+        std::path::absolute(&appinfo_dir)?
+    } else {
+        appinfo_dir.clone()
+    };
+    if root.ends_with("appinfo") {
+        root.pop();
     }
+    if root.ends_with("appcache") {
+        root.pop();
+    }
+    if root.as_os_str().is_empty() {
+        root.push(".");
+    }
+    Ok(SteamInstallation {
+        libraryfolders_vdf: root.join("steamapps/libraryfolders.vdf"),
+        librarycache_dir: root.join("appcache/librarycache"),
+        root,
+        appinfo_path,
+        appinfo_version,
+        appinfo_dir,
+        kind,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -111,10 +134,10 @@ fn discover_in(
     candidates
         .into_iter()
         .filter_map(|(root, kind)| {
-            let appinfo_dir = resolve_source(&root.join("appcache/appinfo")).ok()?;
-            let key = fs::canonicalize(&appinfo_dir).unwrap_or_else(|_| appinfo_dir.clone());
-            seen.insert(key)
-                .then(|| SteamInstallation::new(root, appinfo_dir, kind))
+            let installation = resolve_source(&root, kind).ok()?;
+            let key = fs::canonicalize(&installation.appinfo_path)
+                .unwrap_or_else(|_| installation.appinfo_path.clone());
+            seen.insert(key).then_some(installation)
         })
         .collect()
 }
@@ -152,29 +175,7 @@ pub fn resolve_steam_installation(
             .next()
             .ok_or(CoreError::SteamNotFound);
     };
-    let dir = match resolve_source(path) {
-        Err(CoreError::SteamNotFound) if path.is_dir() => {
-            resolve_source(&path.join("appcache/appinfo"))?
-        }
-        result => result?,
-    };
-    // A bare shard filename resolves to ".". Expand that shorthand for root
-    // inference only, keeping the legacy appinfo_dir and symlink spelling.
-    let mut root = if dir.is_relative() && !dir.ends_with("appcache/appinfo") {
-        std::path::absolute(&dir).unwrap_or_else(|_| dir.clone())
-    } else {
-        dir.clone()
-    };
-    if root.ends_with("appinfo") {
-        root.pop();
-    }
-    if root.ends_with("appcache") {
-        root.pop();
-    }
-    if root.as_os_str().is_empty() {
-        root.push(".");
-    }
-    Ok(SteamInstallation::new(root, dir, SteamInstallKind::Custom))
+    resolve_source(path, SteamInstallKind::Custom)
 }
 
 pub fn resolve_appinfo_dir(override_path: Option<&Path>) -> Result<PathBuf, CoreError> {
@@ -290,15 +291,39 @@ mod tests {
     }
 
     #[test]
-    fn reports_legacy_file_versions() {
+    fn discovers_monolithic_files_and_prefers_shards_after_migration() {
         let temp = tempdir().unwrap();
-        let file = temp.path().join("appinfo.vdf");
-        fs::write(&file, smf_vdf::MAGIC_V41.to_le_bytes()).unwrap();
-        assert!(matches!(
-            resolve_appinfo_dir(Some(temp.path())),
-            Err(CoreError::Vdf(VdfError::UnsupportedVersion {
-                version: AppInfoVersion::V41
-            }))
-        ));
+        let root = temp.path();
+        let cache = root.join("appcache");
+        let dir = cache.join("appinfo");
+        let file = cache.join("appinfo.vdf");
+        fs::create_dir_all(&dir).unwrap();
+        let candidates = || [(root.to_owned(), SteamInstallKind::Native)];
+        for magic in [smf_vdf::MAGIC_V40, smf_vdf::MAGIC_V41] {
+            fs::write(&file, magic.to_le_bytes()).unwrap();
+            let found = discover_in(candidates());
+            assert_eq!(found[0].appinfo_path, file);
+            for path in [root, &cache, &file, &dir] {
+                let install = resolve_steam_installation(Some(path)).unwrap();
+                assert_eq!(install.appinfo_version, AppInfoVersion::from_magic(magic));
+                assert_eq!(install.appinfo_path, file);
+                assert_eq!(install.appinfo_dir, cache);
+                assert_eq!(install.root, root);
+                assert_eq!(
+                    install.libraryfolders_vdf,
+                    root.join("steamapps/libraryfolders.vdf")
+                );
+                assert_eq!(install.librarycache_dir, cache.join("librarycache"));
+            }
+        }
+        let shard = dir.join("appinfo_02.vdf");
+        fs::write(&shard, fixture(2, &[87])).unwrap();
+        assert_eq!(discover_in(candidates())[0].appinfo_path, dir);
+        for path in [root, &cache, &file, &dir, &shard] {
+            let install = resolve_steam_installation(Some(path)).unwrap();
+            assert_eq!(install.appinfo_version, AppInfoVersion::V42);
+            assert_eq!(install.appinfo_path, dir);
+            assert_eq!(install.root, root);
+        }
     }
 }

@@ -5,10 +5,13 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use serde::Serialize;
-use smf_vdf::{Shard, V42Store};
+use serde::{Deserialize, Serialize};
+use smf_vdf::{AppInfoStore, MonolithicAppInfo, Shard, V42Store};
 
-use crate::{CoreError, PatchSet, create_backup, plan_apply, process::check_steam_stopped};
+use crate::{
+    CoreError, PatchSet, backup::backup_monolithic_bytes, create_backup, diff::plan_monolithic,
+    plan_apply, process::check_steam_stopped,
+};
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -64,13 +67,65 @@ impl Default for ApplyOptions {
     }
 }
 
-#[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ApplyReport {
     pub applied_apps: Vec<u32>,
     pub touched_shards: Vec<u8>,
+    #[serde(default)]
+    pub touched_monolithic: bool,
     pub skipped_missing_apps: Vec<u32>,
     pub unchanged_apps: Vec<u32>,
     pub backup_id: Option<String>,
+}
+
+pub fn apply_patches_store(
+    store: &AppInfoStore,
+    patches: &PatchSet,
+    backup_root: Option<&Path>,
+    options: &ApplyOptions,
+) -> Result<ApplyReport, CoreError> {
+    let store = match store {
+        AppInfoStore::V42(store) => return apply_patches(store, patches, backup_root, options),
+        AppInfoStore::Monolithic(store) => store,
+    };
+    check_steam_stopped(options.force_while_steam_running)?;
+    let original = fs::read(store.path())?;
+    let mut source = MonolithicAppInfo::from_bytes(&original)?;
+    if source.version() != store.version() {
+        return Err(CoreError::AppInfoVersionMismatch {
+            expected: store.version(),
+            found: source.version(),
+        });
+    }
+    let plan = plan_monolithic(&source, patches)?;
+    let mut report = ApplyReport {
+        skipped_missing_apps: plan.skipped_missing_apps,
+        unchanged_apps: plan.unchanged_apps,
+        ..ApplyReport::default()
+    };
+    if plan.monolithic_apps.is_empty() {
+        return Ok(report);
+    }
+
+    for app in plan.monolithic_apps {
+        source.set_app_vdf(app.appid, app.updated_vdf)?;
+        report.applied_apps.push(app.appid);
+    }
+    // v40 uses inline keys, so compaction would just re-encode untouched siblings.
+    let bytes = if options.compact_strings && source.header().string_table_offset.is_some() {
+        source.compact_to_bytes()?
+    } else {
+        source.to_bytes()?
+    };
+    drop(source);
+    MonolithicAppInfo::from_bytes(&bytes)?;
+    if let Some(root) = backup_root.filter(|_| options.create_backup) {
+        let backup = backup_monolithic_bytes(store, &original, &report.applied_apps, root)?;
+        report.backup_id = Some(backup.id);
+    }
+    atomic_write(store.path(), &bytes)?;
+    report.touched_monolithic = true;
+    Ok(report)
 }
 
 pub fn apply_patches(

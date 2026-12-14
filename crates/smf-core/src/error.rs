@@ -18,9 +18,16 @@ pub enum CoreError {
     UnsupportedPatchSchema { version: u32 },
     #[error("backup shard {shard:02x} is corrupt: {reason}")]
     BackupCorrupted { shard: u8, reason: String },
+    #[error("invalid AppInfo backup: {0}")]
+    InvalidBackup(String),
+    #[error("AppInfo format mismatch: expected {expected:?}, found {found:?}")]
+    AppInfoVersionMismatch {
+        expected: smf_vdf::AppInfoVersion,
+        found: smf_vdf::AppInfoVersion,
+    },
     #[error("backup not found at {}", .0.display())]
     BackupNotFound(PathBuf),
-    #[error("Steam appinfo directory not found")]
+    #[error("Steam appinfo cache not found")]
     SteamNotFound,
     #[error("invalid text VDF: {0}")]
     InvalidTextVdf(String),

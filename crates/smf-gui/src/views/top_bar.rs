@@ -9,7 +9,7 @@ use gpui_kit::{
 };
 
 use super::{LibraryBrowser, dot, icon};
-use crate::TITLE;
+use crate::{TITLE, format::version_label};
 
 impl LibraryBrowser {
     pub(super) fn top_bar(&self, compact: bool, cx: &Context<Self>) -> Div {
@@ -115,7 +115,7 @@ impl LibraryBrowser {
                         .text_size(px(11.))
                         .bg(p.accent.opacity(0.16))
                         .text_color(p.blue)
-                        .child("v42"),
+                        .child(state.appinfo_version().map_or("v40–v42", version_label)),
                 )
             })
             .child(div().flex_1())

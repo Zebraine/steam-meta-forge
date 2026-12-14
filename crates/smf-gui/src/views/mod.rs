@@ -109,7 +109,7 @@ impl LibraryBrowser {
         if self.state.loading {
             return;
         }
-        self.state.start_loading("Scanning Steam v42 library…");
+        self.state.start_loading("Scanning Steam library…");
         cx.notify();
         let options = self.options.clone();
         let scan = cx.background_spawn(async move {

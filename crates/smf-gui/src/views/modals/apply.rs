@@ -4,11 +4,11 @@ use gpui_kit::{
     component::{Disableable, button::ButtonVariants, checkbox::Checkbox, h_flex, v_flex},
     *,
 };
-use smf_core::{ApplyOptions, ApplyPlan, ApplyReport};
+use smf_core::{AppInfoVersion, ApplyOptions, ApplyPlan, ApplyReport};
 
 use super::{LibraryBrowser, Modal, Panel};
 use crate::{
-    format::{app_ids, count, shard_names},
+    format::{app_ids, appinfo_filename, apply_summary, changed_files},
     views::forms::button,
     workflow::{apply_reviewed, can_write},
 };
@@ -99,10 +99,7 @@ impl LibraryBrowser {
                     "Applied apps  ·  {}",
                     app_ids(&report.applied_apps)
                 ))
-                .child(format!(
-                    "Changed shards  ·  {}",
-                    shard_names(&report.touched_shards)
-                ))
+                .child(changed_files(report))
                 .child(format!(
                     "Backup ID  ·  {}",
                     report.backup_id.as_deref().unwrap_or("No backup created")
@@ -131,11 +128,7 @@ impl LibraryBrowser {
                     .text_color(p.blue)
                     .text_size(px(16.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!(
-                        "{} across {}  ·  Profile {profile}",
-                        count(plan.total_changed_apps(), "app"),
-                        count(plan.total_changed_shards(), "shard")
-                    )),
+                    .child(format!("{}  ·  Profile {profile}", apply_summary(plan))),
             )
             .child(
                 div()
@@ -147,31 +140,34 @@ impl LibraryBrowser {
                         app_ids(&plan.unchanged_apps)
                     )),
             );
+        let apps = plan
+            .shards
+            .values()
+            .flat_map(|shard| &shard.apps)
+            .chain(&plan.monolithic_apps);
         let changes = v_flex()
             .gap(px(10.))
             .child(summary)
-            .children(plan.shards.values().flat_map(|shard| {
-                shard.apps.iter().map(|app| {
-                    v_flex()
-                        .gap(px(8.))
-                        .flex_shrink_0()
-                        .child(
-                            div()
-                                .mt(px(6.))
-                                .text_color(p.blue)
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(format!(
-                                    "{}   /   AppID {}",
-                                    smf_vdf::shard_filename(app.shard),
-                                    app.appid
-                                )),
-                        )
-                        .children(
-                            app.changes
-                                .iter()
-                                .map(|change| self.change_card(change, cx)),
-                        )
-                })
+            .children(apps.map(|app| {
+                v_flex()
+                    .gap(px(8.))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .mt(px(6.))
+                            .text_color(p.blue)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(format!(
+                                "{}   /   AppID {}",
+                                appinfo_filename(app.shard),
+                                app.appid
+                            )),
+                    )
+                    .children(
+                        app.changes
+                            .iter()
+                            .map(|change| self.change_card(change, cx)),
+                    )
             }));
         let option =
             |id: &'static str, label: &'static str, checked, set: fn(&mut ApplyOptions, bool)| {
@@ -198,12 +194,14 @@ impl LibraryBrowser {
                         panel.options.create_backup,
                         |o, v| o.create_backup = v,
                     ))
-                    .child(option(
-                        "compact",
-                        "Compact string tables",
-                        panel.options.compact_strings,
-                        |o, v| o.compact_strings = v,
-                    )),
+                    .children((plan.version != AppInfoVersion::V40).then(|| {
+                        option(
+                            "compact",
+                            "Compact string tables",
+                            panel.options.compact_strings,
+                            |o, v| o.compact_strings = v,
+                        )
+                    })),
             )
             .child(
                 h_flex()

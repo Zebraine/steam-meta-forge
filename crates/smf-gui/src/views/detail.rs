@@ -11,7 +11,10 @@ use gpui_kit::{
 use smf_core::AppDetail;
 
 use super::{LibraryBrowser, dot, icon};
-use crate::{format::install_status, state::DetailTab};
+use crate::{
+    format::{appinfo_filename, install_status},
+    state::DetailTab,
+};
 
 enum Notice {
     Loading,
@@ -55,7 +58,7 @@ impl LibraryBrowser {
                     .as_deref()
                     .unwrap_or("No Steam installation detected");
                 let guidance = format!(
-                    "{cause}\nTry Reload or use --appinfo <PATH> to open a Steam v42 cache."
+                    "{cause}\nTry Reload or use --appinfo <PATH> to open a Steam cache (v40–v42)."
                 );
                 self.notice("Steam library unavailable", &guidance, Notice::Error)
             } else if state
@@ -268,7 +271,7 @@ impl LibraryBrowser {
                 div()
                     .min_w_0()
                     .truncate()
-                    .child(smf_vdf::shard_filename(detail.shard)),
+                    .child(appinfo_filename(detail.shard)),
             )
     }
 

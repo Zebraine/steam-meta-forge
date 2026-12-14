@@ -1,6 +1,7 @@
 mod assets;
 mod catalog;
 mod metadata;
+mod monolithic;
 mod patch;
 mod persistence;
 mod planning;

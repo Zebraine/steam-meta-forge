@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use smf_core::{
-    AppCatalog, AppCatalogEntry, AppDetail, CatalogFilter, CatalogSort, PatchSet, ProfileSummary,
-    SmfWorkspace, SteamInstallation, apply_app_patch, diff_vdf, extract_metadata,
+    AppCatalog, AppCatalogEntry, AppDetail, AppInfoVersion, CatalogFilter, CatalogSort, PatchSet,
+    ProfileSummary, SmfWorkspace, SteamInstallation, apply_app_patch, diff_vdf, extract_metadata,
     resolve_app_artwork,
 };
 
@@ -187,6 +187,10 @@ impl GuiState {
 
     pub fn installation(&self) -> Option<&SteamInstallation> {
         self.library.as_ref().map(|l| &l.workspace.installation)
+    }
+
+    pub fn appinfo_version(&self) -> Option<AppInfoVersion> {
+        self.library.as_ref().map(|l| l.workspace.store.version())
     }
 
     pub fn distinct_app_types(&self) -> &[String] {

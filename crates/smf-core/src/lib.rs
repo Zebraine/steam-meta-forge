@@ -13,13 +13,16 @@ pub mod steam_path;
 pub mod text_vdf;
 pub mod workspace;
 
-pub use apply::{ApplyOptions, ApplyReport, apply_patches, atomic_write};
+pub use apply::{ApplyOptions, ApplyReport, apply_patches, apply_patches_store, atomic_write};
 pub use assets::{AppArtwork, resolve_app_artwork, resolve_app_icon};
 pub use backup::{
-    BackupManifest, BackupShardRecord, RestoreReport, create_backup, list_backups, restore_backup,
+    BackupManifest, BackupMonolithicRecord, BackupShardRecord, RestoreReport, create_backup,
+    create_monolithic_backup, list_backups, restore_backup, restore_backup_to_store,
 };
 pub use catalog::{AppCatalog, AppCatalogEntry, CatalogFilter, CatalogSort, PatchState};
-pub use diff::{AppPlan, ApplyPlan, FieldChange, ShardPlan, diff_vdf, plan_apply};
+pub use diff::{
+    AppPlan, ApplyPlan, FieldChange, ShardPlan, diff_vdf, plan_apply, plan_apply_store,
+};
 pub use error::CoreError;
 pub use library::{LibraryFolder, SteamLibraryIndex};
 pub use metadata::{
@@ -28,7 +31,9 @@ pub use metadata::{
 pub use patch::{AppPatch, PATCH_SCHEMA_VERSION, PatchOp, PatchSet, PatchValue, apply_app_patch};
 pub use process::{detect_running_steam_pids, is_steam_process};
 pub use profile::{AppConfigState, ProfileStore, ProfileSummary, validate_profile_id};
-pub use smf_vdf::{V42Store, VdfMap, VdfValue};
+pub use smf_vdf::{
+    AppInfoStore, AppInfoVersion, MonolithicAppInfo, MonolithicStore, V42Store, VdfMap, VdfValue,
+};
 pub use steam_path::{
     SteamInstallKind, SteamInstallation, discover_steam_installations, resolve_appinfo_dir,
     resolve_steam_installation,

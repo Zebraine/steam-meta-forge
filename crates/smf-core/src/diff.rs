@@ -1,7 +1,10 @@
 use std::{collections::BTreeMap, io};
 
 use serde::Serialize;
-use smf_vdf::{V42Store, VdfError, VdfMap, VdfValue, shard_index_for_app};
+use smf_vdf::{
+    AppInfoStore, AppInfoVersion, MonolithicAppInfo, V42Store, VdfError, VdfMap, VdfValue,
+    shard_index_for_app,
+};
 
 use crate::{AppPatch, CoreError, PatchSet, patch::patched_vdf};
 
@@ -65,7 +68,7 @@ fn diff_map(
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct AppPlan {
     pub appid: u32,
-    pub shard: u8,
+    pub shard: Option<u8>,
     pub changes: Vec<FieldChange>,
     pub updated_vdf: VdfMap,
 }
@@ -76,25 +79,105 @@ pub struct ShardPlan {
     pub apps: Vec<AppPlan>,
 }
 
-#[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct ApplyPlan {
+    pub version: AppInfoVersion,
     pub shards: BTreeMap<u8, ShardPlan>,
+    pub monolithic_apps: Vec<AppPlan>,
     pub skipped_missing_apps: Vec<u32>,
     pub unchanged_apps: Vec<u32>,
 }
 
+impl Default for ApplyPlan {
+    fn default() -> Self {
+        Self {
+            version: AppInfoVersion::V42,
+            shards: BTreeMap::new(),
+            monolithic_apps: Vec::new(),
+            skipped_missing_apps: Vec::new(),
+            unchanged_apps: Vec::new(),
+        }
+    }
+}
+
 impl ApplyPlan {
     pub fn is_empty(&self) -> bool {
-        self.shards.is_empty()
+        self.shards.is_empty() && self.monolithic_apps.is_empty()
     }
 
     pub fn total_changed_apps(&self) -> usize {
-        self.shards.values().map(|shard| shard.apps.len()).sum()
+        self.shards
+            .values()
+            .map(|shard| shard.apps.len())
+            .sum::<usize>()
+            + self.monolithic_apps.len()
     }
 
     pub fn total_changed_shards(&self) -> usize {
         self.shards.len()
     }
+
+    pub fn total_changed_files(&self) -> usize {
+        self.shards.len() + usize::from(!self.monolithic_apps.is_empty())
+    }
+
+    fn plan_app(
+        &mut self,
+        patch: &AppPatch,
+        shard: Option<u8>,
+        before: Option<VdfMap>,
+    ) -> Result<(), CoreError> {
+        let appid = patch.appid;
+        let Some(before) = before else {
+            self.skipped_missing_apps.push(appid);
+            return Ok(());
+        };
+        let Some(updated_vdf) = patched_vdf(&before, patch)? else {
+            self.unchanged_apps.push(appid);
+            return Ok(());
+        };
+        let app = AppPlan {
+            appid,
+            shard,
+            changes: diff_vdf(&before, &updated_vdf),
+            updated_vdf,
+        };
+        match shard {
+            Some(shard) => self
+                .shards
+                .entry(shard)
+                .or_insert_with(|| ShardPlan {
+                    shard,
+                    apps: Vec::new(),
+                })
+                .apps
+                .push(app),
+            None => self.monolithic_apps.push(app),
+        }
+        Ok(())
+    }
+}
+
+pub fn plan_apply_store(store: &AppInfoStore, patches: &PatchSet) -> Result<ApplyPlan, CoreError> {
+    match store {
+        AppInfoStore::V42(store) => plan_apply(store, patches),
+        AppInfoStore::Monolithic(store) => plan_monolithic(&store.load()?, patches),
+    }
+}
+
+pub(crate) fn plan_monolithic(
+    source: &MonolithicAppInfo,
+    patches: &PatchSet,
+) -> Result<ApplyPlan, CoreError> {
+    patches.validate()?;
+    let mut plan = ApplyPlan {
+        version: source.version(),
+        ..ApplyPlan::default()
+    };
+    for patch in patches.apps.values().filter(|patch| patch.enabled) {
+        plan.plan_app(patch, None, source.parse_app(patch.appid)?)?;
+    }
+    Ok(plan)
 }
 
 pub fn plan_apply(store: &V42Store, patches: &PatchSet) -> Result<ApplyPlan, CoreError> {
@@ -118,26 +201,8 @@ pub fn plan_apply(store: &V42Store, patches: &PatchSet) -> Result<ApplyPlan, Cor
             }
             Err(err) => return Err(err.into()),
         };
-        let mut apps = Vec::new();
         for patch in patches {
-            let appid = patch.appid;
-            let Some(before) = source.parse_app(appid)? else {
-                plan.skipped_missing_apps.push(appid);
-                continue;
-            };
-            let Some(updated_vdf) = patched_vdf(&before, patch)? else {
-                plan.unchanged_apps.push(appid);
-                continue;
-            };
-            apps.push(AppPlan {
-                appid,
-                shard,
-                changes: diff_vdf(&before, &updated_vdf),
-                updated_vdf,
-            });
-        }
-        if !apps.is_empty() {
-            plan.shards.insert(shard, ShardPlan { shard, apps });
+            plan.plan_app(patch, Some(shard), source.parse_app(patch.appid)?)?;
         }
     }
     plan.skipped_missing_apps.sort_unstable();

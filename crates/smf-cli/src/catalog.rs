@@ -2,9 +2,9 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use smf_core::{
-    AppArtwork, AppCatalog, AppMetadataView, CatalogFilter, CatalogSort, CoreError, PatchState,
-    SteamInstallKind, SteamInstallation, SteamLibraryIndex, V42Store, detect_running_steam_pids,
-    extract_metadata, list_backups, resolve_app_artwork,
+    AppArtwork, AppCatalog, AppInfoStore, AppInfoVersion, AppMetadataView, CatalogFilter,
+    CatalogSort, CoreError, PatchState, SteamInstallKind, SteamInstallation, SteamLibraryIndex,
+    detect_running_steam_pids, extract_metadata, list_backups, resolve_app_artwork,
 };
 
 use crate::{
@@ -40,6 +40,8 @@ struct DoctorReport<'a> {
     steam_root: PathBuf,
     kind: SteamInstallKind,
     appinfo_dir: PathBuf,
+    appinfo_path: PathBuf,
+    appinfo_version: AppInfoVersion,
     shard_count: usize,
     app_count: usize,
     library_count: usize,
@@ -77,14 +79,16 @@ pub fn doctor(ctx: &Context<'_>, out: Output<'_>) -> Result<(), CliError> {
         }
     };
     let installation = ctx.installation()?;
-    let store = V42Store::open(&installation.appinfo_dir)?;
+    let store = AppInfoStore::open(&installation.appinfo_path)?;
     let library = load_library(&installation)?;
     let backups_dir = ctx.paths.backups_dir()?;
     let report = DoctorReport {
         steam_root: installation.root,
         kind: installation.kind,
         appinfo_dir: installation.appinfo_dir,
-        shard_count: store.list_shards_present().len(),
+        appinfo_path: installation.appinfo_path,
+        appinfo_version: store.version(),
+        shard_count: store.v42().map_or(0, |v42| v42.list_shards_present().len()),
         app_count: store.list_app_ids()?.len(),
         library_count: library.folders.len(),
         installed_app_count: library.installed_app_ids().len(),
@@ -99,12 +103,23 @@ pub fn doctor(ctx: &Context<'_>, out: Output<'_>) -> Result<(), CliError> {
     out.show(&report, |w| {
         writeln!(w, "Steam root: {}", report.steam_root.display())?;
         writeln!(w, "Kind: {:?}", report.kind)?;
-        writeln!(w, "Appinfo: {}", report.appinfo_dir.display())?;
-        writeln!(
-            w,
-            "v42 shards: {}    Apps: {}",
-            report.shard_count, report.app_count
-        )?;
+        writeln!(w, "Appinfo: {}", report.appinfo_path.display())?;
+        if store.is_sharded() {
+            writeln!(w, "Format: v42 (sharded)")?;
+            writeln!(
+                w,
+                "v42 shards: {}    Apps: {}",
+                report.shard_count, report.app_count
+            )?;
+        } else {
+            let version = if report.appinfo_version == AppInfoVersion::V41 {
+                "v41"
+            } else {
+                "v40"
+            };
+            writeln!(w, "Format: {version} (monolithic)")?;
+            writeln!(w, "Apps: {}", report.app_count)?;
+        }
         writeln!(
             w,
             "Libraries: {}    Installed apps: {}",
@@ -167,9 +182,9 @@ struct AppSummary<'a> {
 pub fn list(ctx: &Context<'_>, args: ListArgs, out: Output<'_>) -> Result<(), CliError> {
     let patches = ctx.patches()?;
     let installation = ctx.installation()?;
-    let store = V42Store::open(&installation.appinfo_dir)?;
+    let store = AppInfoStore::open(&installation.appinfo_path)?;
     let library = load_library(&installation)?;
-    let catalog = AppCatalog::load(
+    let catalog = AppCatalog::load_store(
         &store,
         &patches,
         Some(&library),
@@ -254,7 +269,7 @@ pub fn inspect(
         .transpose()?;
     let patch = patches.as_ref().and_then(|set| set.apps.get(&appid));
     let installation = ctx.installation()?;
-    let store = V42Store::open(&installation.appinfo_dir)?;
+    let store = AppInfoStore::open(&installation.appinfo_path)?;
     let vdf = load_app(&store, appid, patch.filter(|_| with_patch))?;
     if raw {
         return out.show(&vdf, |w| output::tree(w, &vdf, 0));

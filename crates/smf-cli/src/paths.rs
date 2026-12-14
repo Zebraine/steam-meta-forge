@@ -5,16 +5,15 @@ use std::{
 
 use clap::Args;
 use smf_core::{
-    AppConfigState, AppPatch, CoreError, PatchSet, ProfileStore, SteamInstallation, V42Store,
+    AppConfigState, AppInfoStore, AppPatch, CoreError, PatchSet, ProfileStore, SteamInstallation,
     VdfMap, apply_app_patch, resolve_steam_installation,
 };
-use smf_vdf::VdfError;
 
 use crate::CliError;
 
 #[derive(Args)]
 pub struct Paths {
-    /// Steam root, appcache or appinfo directory (default: configured root or discovery).
+    /// Steam root, appcache, appinfo directory, appinfo.vdf or a v42 shard.
     #[arg(long, global = true, value_name = "PATH")]
     appinfo: Option<PathBuf>,
     /// Configuration root (default: $XDG_CONFIG_HOME/steam-meta-forge).
@@ -173,24 +172,17 @@ impl Context<'_> {
         })
     }
 
-    pub fn store(&self) -> Result<V42Store, CliError> {
-        Ok(V42Store::open(self.installation()?.appinfo_dir)?)
+    pub fn store(&self) -> Result<AppInfoStore, CliError> {
+        Ok(AppInfoStore::open(&self.installation()?.appinfo_path)?)
     }
 }
 
 pub fn load_app(
-    store: &V42Store,
+    store: &AppInfoStore,
     appid: u32,
     patch: Option<&AppPatch>,
 ) -> Result<VdfMap, CliError> {
-    let mut vdf = match store.load_app(appid) {
-        Ok(Some((_, vdf))) => vdf,
-        Ok(None) => return Err(CliError::MissingApp(appid)),
-        Err(VdfError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
-            return Err(CliError::MissingApp(appid));
-        }
-        Err(e) => return Err(e.into()),
-    };
+    let (_, mut vdf) = store.load_app(appid)?.ok_or(CliError::MissingApp(appid))?;
     if let Some(patch) = patch {
         apply_app_patch(&mut vdf, patch)?;
     }

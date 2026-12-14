@@ -25,9 +25,10 @@ fn workspace_projects_localized_catalog_and_preview_from_same_profile() {
     let catalog = ws.load_catalog(&set).unwrap();
     assert_eq!(catalog.entries()[2].display_name(), Some("Alpha"));
     assert_eq!(catalog.entries()[2].patch_state, PatchState::Enabled);
-    let before = fs::read(ws.store.shard_path(0)).unwrap();
+    let before = fs::read(ws.store.v42().unwrap().shard_path(0)).unwrap();
     let detail = ws.load_app_detail(286, &set).unwrap().unwrap();
-    assert_eq!((detail.appid, detail.shard), (286, 0));
+    assert_eq!((detail.appid, detail.shard), (286, Some(0)));
+    assert_eq!(detail.version, crate::AppInfoVersion::V42);
     assert_eq!(detail.metadata.name.as_deref(), Some("Original"));
     assert_eq!(detail.metadata.localized_names["french"], "Alpha");
     assert_eq!(detail.metadata.release_state.as_deref(), Some("released"));
@@ -45,7 +46,10 @@ fn workspace_projects_localized_catalog_and_preview_from_same_profile() {
     let plan = ws.plan_apply(&set).unwrap();
     assert_eq!(plan.total_changed_apps(), 1);
     assert_eq!(plan.shards[&0].apps[0].changes, detail.pending_changes);
-    assert_eq!(fs::read(ws.store.shard_path(0)).unwrap(), before);
+    assert_eq!(
+        fs::read(ws.store.v42().unwrap().shard_path(0)).unwrap(),
+        before
+    );
     assert!(ws.list_backups().unwrap().is_empty());
 
     let disabled = ws.load_app_detail(142, &set).unwrap().unwrap();
@@ -82,7 +86,7 @@ fn missing_apps_and_shards_return_none_but_corrupt_data_is_reported() {
             .unwrap();
         assert!(ws.load_app_detail(missing, &patches).unwrap().is_none());
     }
-    fs::write(ws.store.shard_path(0), []).unwrap();
+    fs::write(ws.store.v42().unwrap().shard_path(0), []).unwrap();
     assert!(matches!(
         ws.load_app_detail(286, &patches),
         Err(CoreError::Vdf(_))
@@ -105,7 +109,7 @@ fn workspace_apply_and_restore_round_trip_and_reject_untrusted_ids() {
     )
     .unwrap();
     let set = patches();
-    let before = fs::read(ws.store.shard_path(0)).unwrap();
+    let before = fs::read(ws.store.v42().unwrap().shard_path(0)).unwrap();
     let report = ws
         .apply_patches(
             &set,
@@ -149,7 +153,13 @@ fn workspace_apply_and_restore_round_trip_and_reject_untrusted_ids() {
             Err(CoreError::InvalidBackupId(_))
         ));
     }
-    assert_ne!(fs::read(ws.store.shard_path(0)).unwrap(), before);
+    assert_ne!(
+        fs::read(ws.store.v42().unwrap().shard_path(0)).unwrap(),
+        before
+    );
     assert_eq!(ws.restore_backup(&id, true).unwrap().restored_shards, [0]);
-    assert_eq!(fs::read(ws.store.shard_path(0)).unwrap(), before);
+    assert_eq!(
+        fs::read(ws.store.v42().unwrap().shard_path(0)).unwrap(),
+        before
+    );
 }

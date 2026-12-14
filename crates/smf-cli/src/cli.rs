@@ -8,7 +8,7 @@ use crate::paths::Paths;
 #[command(
     name = "smf",
     version,
-    about = "Inspect and patch Steam v42 app metadata"
+    about = "Inspect and patch Steam app metadata (v40–v42)"
 )]
 pub struct Cli {
     #[command(flatten)]
@@ -133,7 +133,7 @@ pub struct ApplyArgs {
     /// Skip the automatic backup for this run.
     #[arg(long)]
     pub no_backup: bool,
-    /// Rebuild string tables in changed shards.
+    /// Rebuild string tables in changed files.
     #[arg(long)]
     pub compact: bool,
 }

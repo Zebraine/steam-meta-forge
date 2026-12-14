@@ -4,7 +4,8 @@ use clap::Parser;
 use sha1::{Digest, Sha1};
 use smf_core::{PatchState, PatchValue, ProfileStore, resolve_steam_installation};
 use smf_vdf::{
-    KeyEncoding, MAGIC_V42, VdfMap, VdfValue, encode_binary, shard_filename, shard_index_for_app,
+    KeyEncoding, MAGIC_V40, MAGIC_V41, MAGIC_V42, VdfMap, VdfValue, encode_binary, shard_filename,
+    shard_index_for_app,
 };
 use tempfile::{TempDir, tempdir};
 
@@ -14,7 +15,10 @@ use crate::{
         MetadataDraft, RawValueType, apply_metadata_draft, drop_app_patch, edit_raw_field,
         save_launch_entries, toggle_app_patch_enabled,
     },
-    format::{install_status, metadata_fields},
+    format::{
+        appinfo_filename, apply_summary, backup_summary, changed_files, install_status,
+        metadata_fields, restored_files, version_label,
+    },
     loader::{Options, load_profiles},
     workflow::apply_reviewed,
 };
@@ -121,6 +125,7 @@ fn ids(state: &GuiState) -> Vec<u32> {
 fn loading_selects_installed_and_resolves_local_assets() {
     let (_temp, options) = fixture();
     let state = loaded(options.clone());
+    assert_eq!(state.appinfo_version().map(version_label), Some("v42"));
     assert_eq!(state.selected_appid, Some(87));
     assert_eq!(state.installation(), state.discovered_installations.first());
     assert_eq!(state.distinct_app_types(), ["Game", "Tool"]);
@@ -139,6 +144,7 @@ fn loading_selects_installed_and_resolves_local_assets() {
         .unwrap()
         .unwrap();
     assert_eq!(install_status(&app), "Installed (1.50 GiB)");
+    assert_eq!(appinfo_filename(app.shard), "appinfo_02.vdf");
     let game = library
         .workspace
         .load_app_detail(286, &library.profiles.patches)
@@ -186,7 +192,7 @@ fn switching_profile_persists_and_rebuilds_details_and_filtered_badges() {
     let mut state = loaded(options);
     let library = state.library.as_ref().unwrap();
     let ws = library.workspace.clone();
-    let original = fs::read(ws.store.shard_path(2)).unwrap();
+    let original = fs::read(ws.store.v42().unwrap().shard_path(2)).unwrap();
     state.selected_detail = ws.load_app_detail(87, &library.profiles.patches).unwrap();
     state.select_tab(DetailTab::Metadata);
     state.set_profiles(load_profiles(&ws.profiles, Some("preview".into())).unwrap());
@@ -226,7 +232,10 @@ fn switching_profile_persists_and_rebuilds_details_and_filtered_badges() {
     state.set_profiles(load_profiles(&ws.profiles, Some("default".into())).unwrap());
     assert!(ids(&state).is_empty());
     assert_eq!(state.selected_appid, None);
-    assert_eq!(fs::read(ws.store.shard_path(2)).unwrap(), original);
+    assert_eq!(
+        fs::read(ws.store.v42().unwrap().shard_path(2)).unwrap(),
+        original
+    );
 }
 
 #[test]
@@ -335,13 +344,126 @@ fn editable(options: Options) -> GuiState {
     state
 }
 
+fn monolithic_round_trip(magic: u32, label: &str) {
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("Steam");
+    let cache = root.join("appcache");
+    fs::create_dir_all(&cache).unwrap();
+    let path = cache.join("appinfo.vdf");
+    let mut map = VdfMap::new();
+    map.set_path(
+        &["appinfo", "common", "name"],
+        VdfValue::String("Original".into()),
+    )
+    .unwrap();
+    let mut keys = Vec::new();
+    let mut bytes = magic.to_le_bytes().to_vec();
+    bytes.extend(1u32.to_le_bytes());
+    let encoding = if magic == MAGIC_V41 {
+        bytes.extend([0; 8]);
+        KeyEncoding::StringTable
+    } else {
+        KeyEncoding::Inline
+    };
+    let payload = encode_binary(&map, encoding, &mut keys).unwrap();
+    bytes.extend(87u32.to_le_bytes());
+    bytes.extend((60 + payload.len() as u32).to_le_bytes());
+    bytes.extend([0; 40]);
+    bytes.extend(Sha1::digest(&payload));
+    bytes.extend(payload);
+    bytes.extend(0u32.to_le_bytes());
+    if magic == MAGIC_V41 {
+        let offset = bytes.len() as u64;
+        bytes[8..16].copy_from_slice(&offset.to_le_bytes());
+        bytes.extend((keys.len() as u32).to_le_bytes());
+        for key in keys {
+            bytes.extend(key.as_bytes());
+            bytes.push(0);
+        }
+    }
+    fs::write(&path, &bytes).unwrap();
+    let options = Options {
+        appinfo: Some(path.clone()),
+        config_dir: Some(temp.path().join("config")),
+        backups: Some(temp.path().join("backups")),
+    };
+    let mut state = editable(options.clone());
+    assert_eq!(state.selected_appid, Some(87));
+    assert_eq!(state.appinfo_version().map(version_label), Some(label));
+    assert_eq!(state.filtered_entries().next().unwrap().shard, None);
+    state
+        .mutate_active_profile(|patches, detail| {
+            let mut draft = MetadataDraft::from_detail(detail);
+            draft.name = "Edited".into();
+            apply_metadata_draft(patches, detail, &draft)?;
+            Ok(())
+        })
+        .unwrap();
+    let detail = state.selected_detail.as_ref().unwrap();
+    assert_eq!(version_label(detail.version), label);
+    assert_eq!(appinfo_filename(detail.shard), "appinfo.vdf");
+    let library = state.library.as_ref().unwrap();
+    let ws = &library.workspace;
+    let patches = &library.profiles.patches;
+    let plan = ws.plan_apply(patches).unwrap();
+    assert_eq!(apply_summary(&plan), "1 app in appinfo.vdf");
+    assert_eq!(plan.monolithic_apps[0].changes, detail.pending_changes);
+    assert_eq!(
+        appinfo_filename(plan.monolithic_apps[0].shard),
+        "appinfo.vdf"
+    );
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    let report = apply_reviewed(
+        ws,
+        patches,
+        &plan,
+        &smf_core::ApplyOptions {
+            force_while_steam_running: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(changed_files(&report), "Changed file  ·  appinfo.vdf");
+    let applied = ws.load_app_detail(87, patches).unwrap().unwrap();
+    assert_eq!(applied.metadata.name.as_deref(), Some("Edited"));
+    assert!(applied.pending_changes.is_empty());
+    let backups = ws.list_backups().unwrap();
+    assert_eq!(backups.len(), 1);
+    assert_eq!(
+        backup_summary(&backups[0]),
+        format!("appinfo.vdf ({label})")
+    );
+    let restored = ws.restore_backup(&backups[0].id, true).unwrap();
+    assert_eq!(restored_files(&restored), "Restored  ·  appinfo.vdf");
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+
+    // A reload after a Steam upgrade must not reopen the stale selected file.
+    write_app(&root, 286, "Migrated", "Game");
+    let snapshot = options
+        .load(state.installation().cloned(), &mut Vec::new())
+        .unwrap();
+    state.set_library(snapshot);
+    assert_eq!(state.appinfo_version().map(version_label), Some("v42"));
+    assert_eq!(state.selected_appid, Some(286));
+}
+
+#[test]
+fn v41_review_apply_and_restore() {
+    monolithic_round_trip(MAGIC_V41, "v41");
+}
+
+#[test]
+fn v40_review_apply_and_restore() {
+    monolithic_round_trip(MAGIC_V40, "v40");
+}
+
 #[test]
 fn profile_edits_preview_apply_and_restore_the_exact_original_shard() {
     let (_temp, options) = fixture();
     let mut state = editable(options);
     let ws = state.library.as_ref().unwrap().workspace.clone();
     let shard = shard_index_for_app(87);
-    let path = ws.store.shard_path(shard);
+    let path = ws.store.v42().unwrap().shard_path(shard);
     let original = fs::read(&path).unwrap();
     state
         .mutate_active_profile(|patches, app| {
@@ -394,6 +516,7 @@ fn profile_edits_preview_apply_and_restore_the_exact_original_shard() {
     let plan = ws.plan_apply(&saved).unwrap();
     assert_eq!(plan.total_changed_apps(), 1);
     assert_eq!(plan.total_changed_shards(), 1);
+    assert_eq!(apply_summary(&plan), "1 app across 1 shard");
     assert_eq!(plan.shards[&shard].apps[0].changes, detail.pending_changes);
     assert_eq!(fs::read(&path).unwrap(), original);
     assert!(ws.list_backups().unwrap().is_empty());
@@ -406,6 +529,7 @@ fn profile_edits_preview_apply_and_restore_the_exact_original_shard() {
     let report = apply_reviewed(&ws, &saved, &plan, &options).unwrap();
     assert_eq!(report.applied_apps, [87]);
     assert_eq!(report.touched_shards, [shard]);
+    assert_eq!(changed_files(&report), "Changed shards  ·  appinfo_02.vdf");
     assert_ne!(fs::read(&path).unwrap(), original);
     let applied = ws.load_app_detail(87, &saved).unwrap().unwrap();
     assert_eq!(applied.metadata, detail.effective_metadata);
@@ -414,9 +538,14 @@ fn profile_edits_preview_apply_and_restore_the_exact_original_shard() {
     let backups = ws.list_backups().unwrap();
     assert_eq!(backups.len(), 1);
     assert_eq!(backups[0].affected_apps, [87]);
+    assert_eq!(backup_summary(&backups[0]), "1 shard");
     assert_eq!(report.backup_id.as_ref(), Some(&backups[0].id));
     let restored = ws.restore_backup(&backups[0].id, true).unwrap();
     assert_eq!(restored.restored_shards, [shard]);
+    assert_eq!(
+        restored_files(&restored),
+        "Restored shards  ·  appinfo_02.vdf"
+    );
     assert_eq!(fs::read(&path).unwrap(), original);
     assert_eq!(ws.plan_apply(&saved).unwrap(), plan);
 }
@@ -532,7 +661,7 @@ fn stale_review_and_concurrent_profile_changes_are_rejected() {
         ..Default::default()
     };
     write_app(&ws.installation.root, 87, "Steam update", "Game");
-    let path = ws.store.shard_path(shard_index_for_app(87));
+    let path = ws.store.v42().unwrap().shard_path(shard_index_for_app(87));
     let updated = fs::read(&path).unwrap();
     assert!(apply_reviewed(&ws, &saved, &plan, &options).is_err());
     let refreshed = ws.plan_apply(&saved).unwrap();

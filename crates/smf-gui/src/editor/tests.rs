@@ -19,7 +19,8 @@ fn detail(patches: &PatchSet) -> AppDetail {
     }
     AppDetail {
         appid: 42,
-        shard: smf_vdf::shard_index_for_app(42),
+        shard: Some(smf_vdf::shard_index_for_app(42)),
+        version: smf_core::AppInfoVersion::V42,
         metadata: extract_metadata(42, &raw),
         effective_metadata: extract_metadata(42, &effective),
         artwork: AppArtwork::default(),

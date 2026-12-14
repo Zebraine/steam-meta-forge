@@ -7,7 +7,7 @@ use smf_core::{BackupManifest, RestoreReport};
 
 use super::{LibraryBrowser, Modal, Panel};
 use crate::{
-    format::{app_ids, count, shard_names},
+    format::{app_ids, backup_summary, restored_files, version_label},
     views::forms::button,
     workflow::can_write,
 };
@@ -120,10 +120,7 @@ impl LibraryBrowser {
                         .child("Backup restored"),
                 )
                 .child(format!("Backup ID  ·  {}", report.backup_id))
-                .child(format!(
-                    "Restored shards  ·  {}",
-                    shard_names(&report.restored_shards)
-                ))
+                .child(restored_files(report))
                 .child(format!(
                     "Affected apps  ·  {}",
                     app_ids(&report.affected_apps)
@@ -138,28 +135,84 @@ impl LibraryBrowser {
         let destination = self
             .state
             .installation()
-            .map(|item| item.appinfo_dir.display().to_string())
+            .map(|item| item.appinfo_path.display().to_string())
             .unwrap_or_default();
-        let list = v_flex().gap(px(10.)).children(panel.entries.iter().enumerate().map(|(index, entry)| {
-            let confirming = panel.confirming.as_ref() == Some(&entry.id);
-            let id = entry.id.clone();
-            v_flex().flex_shrink_0().rounded(px(6.)).bg(p.card).p(px(14.)).gap(px(6.))
-                .child(h_flex().gap(px(12.))
-                    .child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(entry.id.clone()))
-                    .child(div().text_color(p.secondary).child(local_time(entry.created_at_unix)))
-                    .when(!confirming, |row| row.child(button(("restore", index), "Restore")
-                        .on_click(cx.listener(move |view, _, _, cx| view.confirm_backup(Some(id.clone()), cx))))))
-                .child(format!("{}  ·  Apps {}", count(entry.shards.len(), "shard"), app_ids(&entry.affected_apps)))
-                .child(div().text_size(px(12.)).text_color(p.secondary).child(format!("Source  ·  {}", entry.source_appinfo_dir.display())))
-                .when(confirming, |s| s
-                    .child(div().text_color(p.warning).child(format!("Replace entire shards in {destination}? Changes since this backup will be lost.")))
-                    .child(h_flex().gap(px(8.))
-                        .child(button("confirm-restore", "Confirm Restore").primary()
-                            .disabled(!can_write(&self.state.steam_pids, modal.force))
-                            .on_click(cx.listener(|view, _, _, cx| view.restore_confirmed(cx))))
-                        .child(button("cancel-restore", "Cancel")
-                            .on_click(cx.listener(|view, _, _, cx| view.confirm_backup(None, cx))))))
-        }));
+        let list = v_flex()
+            .gap(px(10.))
+            .children(panel.entries.iter().enumerate().map(|(index, entry)| {
+                let confirming = panel.confirming.as_ref() == Some(&entry.id);
+                let version = entry.appinfo_version();
+                let compatible = self.state.appinfo_version() == Some(version);
+                let id = entry.id.clone();
+                v_flex()
+                    .flex_shrink_0()
+                    .rounded(px(6.))
+                    .bg(p.card)
+                    .p(px(14.))
+                    .gap(px(6.))
+                    .child(
+                        h_flex()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(entry.id.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_color(p.secondary)
+                                    .child(local_time(entry.created_at_unix)),
+                            )
+                            .when(!compatible, |row| {
+                                row.child(
+                                    div()
+                                        .text_color(p.warning)
+                                        .child(format!("Requires {}", version_label(version))),
+                                )
+                            })
+                            .when(compatible && !confirming, |row| {
+                                row.child(button(("restore", index), "Restore").on_click(
+                                    cx.listener(move |view, _, _, cx| {
+                                        view.confirm_backup(Some(id.clone()), cx)
+                                    }),
+                                ))
+                            }),
+                    )
+                    .child(format!(
+                        "{}  ·  Apps {}",
+                        backup_summary(entry),
+                        app_ids(&entry.affected_apps)
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.secondary)
+                            .child(format!("Source  ·  {}", entry.source_appinfo_dir.display())),
+                    )
+                    .when(confirming, |s| {
+                        s.child(div().text_color(p.warning).child(format!(
+                            "Restore to {destination}? Changes since this backup will be lost."
+                        )))
+                        .child(
+                            h_flex()
+                                .gap(px(8.))
+                                .child(
+                                    button("confirm-restore", "Confirm Restore")
+                                        .primary()
+                                        .disabled(!can_write(&self.state.steam_pids, modal.force))
+                                        .on_click(
+                                            cx.listener(|view, _, _, cx| {
+                                                view.restore_confirmed(cx)
+                                            }),
+                                        ),
+                                )
+                                .child(button("cancel-restore", "Cancel").on_click(
+                                    cx.listener(|view, _, _, cx| view.confirm_backup(None, cx)),
+                                )),
+                        )
+                    })
+            }));
         body.children(self.steam_warning(modal, "restore", cx))
             .child(self.modal_scroll(modal, list))
     }

@@ -10,10 +10,10 @@ use crate::state::{LibrarySnapshot, Profiles};
 #[derive(Clone, Parser)]
 #[command(
     version,
-    about = "Edit Steam v42 metadata in profiles, review changes and restore backups"
+    about = "Edit Steam metadata (v40–v42) in profiles, review changes and restore backups"
 )]
 pub struct Options {
-    /// Steam root, appcache, appinfo directory or v42 shard.
+    /// Steam root, appcache, appinfo directory, appinfo.vdf or a v42 shard.
     #[arg(long, value_name = "PATH")]
     pub appinfo: Option<PathBuf>,
     /// Configuration root (default $XDG_CONFIG_HOME/steam-meta-forge).
@@ -59,9 +59,9 @@ impl Options {
         if let Some(path) = self.appinfo.or(configured) {
             match resolve_steam_installation(Some(&path)) {
                 Ok(custom) => {
-                    let canonical = custom.appinfo_dir.canonicalize()?;
+                    let canonical = custom.appinfo_path.canonicalize()?;
                     installations.retain(|item| {
-                        item.appinfo_dir.canonicalize().as_ref().ok() != Some(&canonical)
+                        item.appinfo_path.canonicalize().as_ref().ok() != Some(&canonical)
                     });
                     installations.insert(0, custom);
                 }
@@ -73,6 +73,14 @@ impl Options {
         }
 
         let installation = selected
+            // The selected installation may have migrated to shards since the last scan.
+            .map(|selected| {
+                installations
+                    .iter()
+                    .find(|item| item.root == selected.root)
+                    .cloned()
+                    .unwrap_or(selected)
+            })
             .or_else(|| installations.first().cloned())
             .ok_or(CoreError::SteamNotFound)?;
         let workspace = SmfWorkspace::open(installation, config, backups)?;

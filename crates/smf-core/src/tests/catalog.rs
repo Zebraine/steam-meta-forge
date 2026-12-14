@@ -124,7 +124,7 @@ fn catalog_joins_metadata_installation_and_patches_without_changing_raw_fields()
     assert_eq!(rows[1].patch_state, PatchState::Disabled);
     assert_eq!(rows[1].patch_op_count, 1);
     let row = &rows[2];
-    assert_eq!((row.appid, row.shard), (286, 0));
+    assert_eq!((row.appid, row.shard), (286, Some(0)));
     assert_eq!(row.name.as_deref(), Some("Original"));
     assert_eq!(row.display_name(), Some("Alpha"));
     assert_eq!(row.oslist.as_deref(), Some("linux,windows"));

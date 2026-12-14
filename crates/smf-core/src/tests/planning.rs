@@ -87,11 +87,13 @@ fn plan_reads_only_enabled_shards_and_classifies_missing_and_unchanged_apps() {
     assert!(!plan.is_empty());
     assert_eq!(plan.total_changed_apps(), 1);
     assert_eq!(plan.total_changed_shards(), 1);
+    assert_eq!(plan.total_changed_files(), 1);
+    assert_eq!(plan.version, crate::AppInfoVersion::V42);
     assert_eq!(plan.skipped_missing_apps, [11, 375]);
     assert_eq!(plan.unchanged_apps, [87, 299]);
     let app = &plan.shards[&0].apps[0];
     assert_eq!(app.appid, 286);
-    assert_eq!(app.shard, 0);
+    assert_eq!(app.shard, Some(0));
     assert_eq!(app.changes.len(), 1);
     assert_eq!(app.changes[0].path, NAME);
     assert_eq!(app.changes[0].before, Some(text("Game 286")));

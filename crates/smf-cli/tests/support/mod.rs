@@ -41,13 +41,15 @@ fn write_shard(store: &V42Store, index: u8, apps: &[(u32, &str, &str)]) {
     fs::write(store.shard_path(index), shard.to_bytes().unwrap()).unwrap();
 }
 
-// Seed the encoder with empty VDF maps (one byte, 0x08) and an unused key.
-// The production Shard writer builds all actual app payloads and checksums.
+// SHA-1 of an empty VDF map (one byte, 0x08).
+pub const EMPTY_MAP_SHA1: [u8; 20] = [
+    0x8d, 0x88, 0x3f, 0x15, 0x77, 0xca, 0x8c, 0x33, 0x4b, 0x7c, 0x6d, 0x75, 0xcc, 0xb7, 0x12, 0x09,
+    0xd7, 0x1c, 0xed, 0x13,
+];
+
+// Seed the encoder with empty maps and an unused key. The production Shard
+// writer builds all actual app payloads and checksums.
 fn seed(shard: u8, apps: &[(u32, &str, &str)]) -> Shard {
-    const EMPTY_MAP_SHA1: [u8; 20] = [
-        0x8d, 0x88, 0x3f, 0x15, 0x77, 0xca, 0x8c, 0x33, 0x4b, 0x7c, 0x6d, 0x75, 0xcc, 0xb7, 0x12,
-        0x09, 0xd7, 0x1c, 0xed, 0x13,
-    ];
     let mut index = Vec::new();
     let mut data = Vec::new();
     for &(id, _, _) in apps {

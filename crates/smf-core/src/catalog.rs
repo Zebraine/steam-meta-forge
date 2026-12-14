@@ -6,7 +6,8 @@ use std::{
 use serde::Serialize;
 
 use crate::{
-    CoreError, PatchSet, SteamLibraryIndex, V42Store, VdfValue, metadata::company, resolve_app_icon,
+    AppInfoStore, CoreError, PatchSet, SteamLibraryIndex, V42Store, VdfValue, metadata::company,
+    resolve_app_icon,
 };
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,7 +20,7 @@ pub enum PatchState {
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct AppCatalogEntry {
     pub appid: u32,
-    pub shard: u8,
+    pub shard: Option<u8>,
     pub name: Option<String>,
     pub localized_name: Option<String>,
     pub sort_as: Option<String>,
@@ -86,47 +87,57 @@ impl AppCatalog {
         librarycache_dir: Option<&Path>,
         preferred_langs: &[&str],
     ) -> Result<Self, CoreError> {
+        Self::load_store(
+            &AppInfoStore::V42(store.clone()),
+            patches,
+            library,
+            librarycache_dir,
+            preferred_langs,
+        )
+    }
+
+    pub fn load_store(
+        store: &AppInfoStore,
+        patches: &PatchSet,
+        library: Option<&SteamLibraryIndex>,
+        librarycache_dir: Option<&Path>,
+        preferred_langs: &[&str],
+    ) -> Result<Self, CoreError> {
         patches.validate()?;
         let mut entries = Vec::new();
-        for shard in store.list_shards_present() {
-            let source = store.load_shard(shard)?;
-            entries.reserve(source.entries().len());
-            for app in source.entries() {
-                let appid = app.appid;
-                let Some(vdf) = source.parse_app(appid)? else {
-                    continue;
-                };
-                // Project only list fields. Full launch entries and artwork belong to detail.
-                let common = vdf
-                    .get_path(&["appinfo", "common"])
-                    .and_then(VdfValue::as_map);
-                let text = |key| common?.get(key)?.as_str();
-                let names = common
-                    .and_then(|m| m.get("name_localized"))
-                    .and_then(VdfValue::as_map);
-                let localized_name = preferred_langs
-                    .iter()
-                    .find_map(|lang| names?.get_ignore_ascii_case(lang)?.as_str());
-                let size_on_disk = library.and_then(|index| index.size_on_disk(appid));
-                entries.push(AppCatalogEntry {
-                    appid,
-                    shard,
-                    name: text("name").map(str::to_owned),
-                    localized_name: localized_name.map(str::to_owned),
-                    sort_as: text("sort_as").map(str::to_owned),
-                    app_type: text("type").map(str::to_owned),
-                    developer: company(&vdf, "developer").map(str::to_owned),
-                    publisher: company(&vdf, "publisher").map(str::to_owned),
-                    oslist: text("oslist").map(str::to_owned),
-                    icon_path: librarycache_dir
-                        .and_then(|dir| resolve_app_icon(dir, appid, text("icon"))),
-                    installed: size_on_disk.is_some(),
-                    size_on_disk,
-                    patch_state: PatchState::None,
-                    patch_op_count: 0,
-                });
-            }
-        }
+        store.for_each_app(|context, vdf| {
+            let appid = context.info.appid;
+            // Project only list fields. Full launch entries and artwork belong to detail.
+            let common = vdf
+                .get_path(&["appinfo", "common"])
+                .and_then(VdfValue::as_map);
+            let text = |key| common?.get(key)?.as_str();
+            let names = common
+                .and_then(|m| m.get("name_localized"))
+                .and_then(VdfValue::as_map);
+            let localized_name = preferred_langs
+                .iter()
+                .find_map(|lang| names?.get_ignore_ascii_case(lang)?.as_str());
+            let size_on_disk = library.and_then(|index| index.size_on_disk(appid));
+            entries.push(AppCatalogEntry {
+                appid,
+                shard: context.shard,
+                name: text("name").map(str::to_owned),
+                localized_name: localized_name.map(str::to_owned),
+                sort_as: text("sort_as").map(str::to_owned),
+                app_type: text("type").map(str::to_owned),
+                developer: company(&vdf, "developer").map(str::to_owned),
+                publisher: company(&vdf, "publisher").map(str::to_owned),
+                oslist: text("oslist").map(str::to_owned),
+                icon_path: librarycache_dir
+                    .and_then(|dir| resolve_app_icon(dir, appid, text("icon"))),
+                installed: size_on_disk.is_some(),
+                size_on_disk,
+                patch_state: PatchState::None,
+                patch_op_count: 0,
+            });
+            Ok(())
+        })?;
         entries.sort_unstable_by_key(|e| e.appid);
         let mut catalog = Self { entries };
         catalog.refresh_patch_states(patches);

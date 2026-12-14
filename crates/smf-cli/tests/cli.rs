@@ -1,4 +1,5 @@
 mod library;
+mod monolithic;
 mod profiles;
 mod support;
 
@@ -105,6 +106,8 @@ fn doctor_reports_cache_and_xdg_state_before_and_after_apply() {
         json!(s.home.path().join(".local/share/Steam/appcache/appinfo"))
     );
     assert_eq!(info["shard_count"], 2);
+    assert_eq!(info["appinfo_version"], "V42");
+    assert_eq!(info["appinfo_path"], info["appinfo_dir"]);
     assert_eq!(info["app_count"], 3);
     assert!(info["steam_pids"].is_array());
     assert_eq!(info["mode"], "profile");
