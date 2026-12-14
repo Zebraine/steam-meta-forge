@@ -1,17 +1,22 @@
 use std::{
     collections::BTreeSet,
     fs::{self, File},
-    io::{self, Cursor, Read},
+    io::{self, BufRead, Cursor, Read},
     path::{Path, PathBuf},
 };
 
-use image::{DynamicImage, ImageFormat, ImageReader, Limits};
+use image::{
+    ImageDecoder, ImageFormat, ImageReader, Limits,
+    codecs::png::{CompressionType, FilterType, PngEncoder},
+};
 use sha2::{Digest, Sha256};
 
 use super::{ArtworkFormat, ArtworkPatch};
 use crate::{CoreError, atomic_write};
 
 pub(crate) const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_DIMENSION: u32 = 16384;
+const MAX_ALLOC: u64 = 256 * 1024 * 1024;
 
 pub(super) fn validate_hash(hash: &str) -> Result<(), CoreError> {
     if hash.len() != 64
@@ -53,32 +58,111 @@ fn read_image(path: &Path) -> Result<Vec<u8>, CoreError> {
     Ok(bytes)
 }
 
-fn decode(bytes: &[u8]) -> Result<(ImageFormat, DynamicImage), CoreError> {
-    check_size(bytes.len() as u64)?;
-    let format = image::guess_format(bytes)?;
-    if !matches!(
-        format,
-        ImageFormat::Png
-            | ImageFormat::Jpeg
-            | ImageFormat::WebP
-            | ImageFormat::Bmp
-            | ImageFormat::Gif
-    ) {
-        return Err(CoreError::InvalidArtwork(
-            "expected PNG, JPEG, WebP, BMP or GIF".into(),
-        ));
-    }
+fn image_reader(bytes: &[u8], format: ImageFormat) -> ImageReader<Cursor<&[u8]>> {
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = Limits::default();
-    limits.max_image_width = Some(16384);
-    limits.max_image_height = Some(16384);
-    limits.max_alloc = Some(256 * 1024 * 1024);
+    limits.max_image_width = Some(MAX_DIMENSION);
+    limits.max_image_height = Some(MAX_DIMENSION);
+    limits.max_alloc = Some(MAX_ALLOC);
     reader.limits(limits);
-    let image = reader.decode()?;
-    if image.width() == 0 || image.height() == 0 {
-        return Err(CoreError::InvalidArtwork("empty image".into()));
+    reader
+}
+
+fn validate_png(bytes: &[u8]) -> Result<(), CoreError> {
+    let invalid = || CoreError::InvalidArtwork("invalid or truncated PNG chunk".into());
+    let mut chunks = bytes
+        .strip_prefix(b"\x89PNG\r\n\x1a\n")
+        .ok_or_else(invalid)?;
+    let mut first = true;
+    let mut idat_bytes = 0;
+    let mut ended_idat = false;
+    loop {
+        let (length, chunk) = chunks.split_first_chunk::<4>().ok_or_else(invalid)?;
+        let len = u32::from_be_bytes(*length) as usize;
+        // The CRC covers the four-byte type and the payload, excluding the length.
+        let end = len.checked_add(4).ok_or_else(invalid)?;
+        let (body, rest) = chunk.split_at_checked(end).ok_or_else(invalid)?;
+        let (crc, rest) = rest.split_first_chunk::<4>().ok_or_else(invalid)?;
+        if crc32fast::hash(body) != u32::from_be_bytes(*crc) {
+            return Err(CoreError::InvalidArtwork("PNG chunk CRC mismatch".into()));
+        }
+        let kind = &body[..4];
+        if !kind.iter().all(u8::is_ascii_alphabetic) {
+            return Err(invalid());
+        }
+        match kind {
+            b"IHDR" if first && len == 13 => {}
+            _ if first => return Err(invalid()),
+            b"PLTE" if idat_bytes == 0 => {}
+            b"IDAT" if ended_idat => return Err(invalid()),
+            b"IDAT" => idat_bytes += len,
+            // A zlib stream contains at least a header, a block and an Adler-32.
+            b"IEND" if len == 0 && idat_bytes >= 8 && rest.is_empty() => return Ok(()),
+            _ if kind[0].is_ascii_lowercase() => ended_idat = idat_bytes > 0,
+            _ => return Err(invalid()),
+        }
+        first = false;
+        chunks = rest;
     }
-    Ok((format, image))
+}
+
+fn validate_jpeg(bytes: &[u8]) -> Result<(), CoreError> {
+    let invalid = || CoreError::InvalidArtwork("invalid or truncated JPEG marker".into());
+    let mut rest = bytes.strip_prefix(&[0xff, 0xd8]).ok_or_else(invalid)?;
+    let mut in_scan = false;
+    let mut saw_data = false;
+    loop {
+        if in_scan {
+            // Skip entropy data in bulk. FF00 and restart markers continue the scan.
+            saw_data |= rest.skip_until(0xff)? > 1;
+        } else {
+            rest = rest.strip_prefix(&[0xff]).ok_or_else(invalid)?;
+        }
+        while let Some(next) = rest.strip_prefix(&[0xff]) {
+            rest = next;
+        }
+        let (&marker, next) = rest.split_first().ok_or_else(invalid)?;
+        rest = next;
+        match marker {
+            0x00 if in_scan => {
+                saw_data = true;
+                continue;
+            }
+            0xd0..=0xd7 if in_scan => continue,
+            0xd9 if saw_data => return Ok(()),
+            0x01 => continue, // Standalone TEM marker
+            0xc0..=0xcf | 0xda..=0xfe => {}
+            _ => return Err(invalid()),
+        }
+        // Segment lengths include the length field, but exclude the marker.
+        let len = u16::from_be_bytes(*rest.first_chunk().ok_or_else(invalid)?) as usize;
+        if len < 2 || (in_scan && !saw_data) {
+            return Err(invalid());
+        }
+        let (segment, next) = rest.split_at_checked(len).ok_or_else(invalid)?;
+        in_scan = marker == 0xda; // SOS, possibly one of several progressive scans
+        if in_scan {
+            if len < 8 || len != 6 + 2 * usize::from(segment[2]) {
+                return Err(invalid());
+            }
+            saw_data = false;
+        }
+        rest = next;
+    }
+}
+
+fn passthrough_format(bytes: &[u8], format: ImageFormat) -> Result<ArtworkFormat, CoreError> {
+    match format {
+        ImageFormat::Png => {
+            validate_png(bytes)?;
+            Ok(ArtworkFormat::Png)
+        }
+        ImageFormat::Jpeg => {
+            validate_jpeg(bytes)?;
+            Ok(ArtworkFormat::Jpg)
+        }
+        _ => Err(CoreError::InvalidArtwork("expected PNG or JPEG".into())),
+    }
 }
 
 pub(crate) fn verify_image(
@@ -86,19 +170,22 @@ pub(crate) fn verify_image(
     hash: &str,
     format: ArtworkFormat,
 ) -> Result<(u32, u32), CoreError> {
+    check_size(bytes.len() as u64)?;
     if digest(bytes) != hash {
         return Err(CoreError::InvalidArtwork(format!(
             "SHA-256 mismatch for {hash}"
         )));
     }
-    let (actual, image) = decode(bytes)?;
-    if !matches!(
-        (actual, format),
-        (ImageFormat::Png, ArtworkFormat::Png) | (ImageFormat::Jpeg, ArtworkFormat::Jpg)
-    ) {
+    let actual = image::guess_format(bytes)?;
+    if passthrough_format(bytes, actual)? != format {
         return Err(CoreError::InvalidArtwork(format!(
             "format mismatch for {hash}"
         )));
+    }
+    // Bundles cross a trust boundary. Also decode their compressed pixel data.
+    let image = image_reader(bytes, actual).decode()?;
+    if image.width() == 0 || image.height() == 0 {
+        return Err(CoreError::InvalidArtwork("empty image".into()));
     }
     Ok((image.width(), image.height()))
 }
@@ -120,24 +207,55 @@ impl ManagedArtworkStore {
     }
 
     pub fn ingest_bytes(&self, bytes: &[u8]) -> Result<ArtworkPatch, CoreError> {
-        let (format, image) = decode(bytes)?;
-        let mut png = Cursor::new(Vec::new());
-        let (format, stored) = match format {
-            ImageFormat::Png => (ArtworkFormat::Png, bytes),
-            ImageFormat::Jpeg => (ArtworkFormat::Jpg, bytes),
+        check_size(bytes.len() as u64)?;
+        let format = image::guess_format(bytes)?;
+        let reader = image_reader(bytes, format);
+        let mut png = Vec::new();
+        let (format, stored, width, height) = match format {
+            ImageFormat::Png | ImageFormat::Jpeg => {
+                let (width, height) = reader.into_dimensions()?;
+                // into_dimensions checks the side limits but skips decode's allocation
+                // check. Only very large images can exceed it, even at 8 bytes/pixel.
+                if u64::from(width) * u64::from(height) * 8 > MAX_ALLOC
+                    && image_reader(bytes, format).into_decoder()?.total_bytes() > MAX_ALLOC
+                {
+                    return Err(CoreError::InvalidArtwork(
+                        "decoded image exceeds 256 MiB limit".into(),
+                    ));
+                }
+                (passthrough_format(bytes, format)?, bytes, width, height)
+            }
+            ImageFormat::WebP | ImageFormat::Bmp | ImageFormat::Gif => {
+                let image = reader.decode()?;
+                image.write_with_encoder(PngEncoder::new_with_quality(
+                    &mut png,
+                    CompressionType::Fast,
+                    FilterType::Sub,
+                ))?;
+                check_size(png.len() as u64)?;
+                (
+                    ArtworkFormat::Png,
+                    png.as_slice(),
+                    image.width(),
+                    image.height(),
+                )
+            }
             _ => {
-                image.write_to(&mut png, ImageFormat::Png)?;
-                check_size(png.position())?;
-                (ArtworkFormat::Png, png.get_ref().as_slice())
+                return Err(CoreError::InvalidArtwork(
+                    "expected PNG, JPEG, WebP, BMP or GIF".into(),
+                ));
             }
         };
+        if width == 0 || height == 0 {
+            return Err(CoreError::InvalidArtwork("empty image".into()));
+        }
         let sha256 = digest(stored);
         self.write_verified(&sha256, format, stored)?;
         Ok(ArtworkPatch::Set {
             sha256,
             format,
-            width: image.width(),
-            height: image.height(),
+            width,
+            height,
         })
     }
 
@@ -174,19 +292,32 @@ impl ManagedArtworkStore {
         }
     }
 
+    // Preview only. Writes and exports must still verify the file contents.
+    pub fn existing_asset_path(
+        &self,
+        sha256: &str,
+        format: ArtworkFormat,
+    ) -> Result<PathBuf, CoreError> {
+        self.check_root()?;
+        let path = self.asset_path(sha256, format)?;
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() => check_size(meta.len())?,
+            _ => {
+                return Err(CoreError::InvalidArtwork(format!(
+                    "missing or unsafe managed asset {}",
+                    path.display()
+                )));
+            }
+        }
+        Ok(path)
+    }
+
     pub(crate) fn verified_bytes(
         &self,
         hash: &str,
         format: ArtworkFormat,
     ) -> Result<Vec<u8>, CoreError> {
-        self.check_root()?;
-        let path = self.asset_path(hash, format)?;
-        if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
-            return Err(CoreError::InvalidArtwork(format!(
-                "missing or unsafe managed asset {}",
-                path.display()
-            )));
-        }
+        let path = self.existing_asset_path(hash, format)?;
         let bytes = read_image(&path)?;
         if digest(&bytes) != hash {
             return Err(CoreError::InvalidArtwork(format!(

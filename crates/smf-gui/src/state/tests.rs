@@ -434,7 +434,13 @@ fn artwork_previews_and_counts_follow_the_profile_even_after_metadata_edits() {
     assert_eq!(detail.artwork.hero.as_ref(), Some(&custom));
     let library = state.library.take().unwrap();
     let (library, cleared) = library
-        .edit_artwork(87, Hero, ArtworkEdit::Clear, &EN)
+        .edit_artwork(
+            87,
+            Hero,
+            ArtworkEdit::Clear,
+            state.selected_detail.take(),
+            &EN,
+        )
         .unwrap();
     assert_eq!(artwork_status(&cleared, Hero), ArtworkStatus::PendingClear);
     assert_eq!(cleared.artwork.hero.as_ref(), Some(&official));
@@ -443,7 +449,13 @@ fn artwork_previews_and_counts_follow_the_profile_even_after_metadata_edits() {
     let image = temp.path().join("logo.png");
     fs::write(&image, PNG).unwrap();
     let (library, preview) = library
-        .edit_artwork(87, Logo, ArtworkEdit::Set(image.clone()), &EN)
+        .edit_artwork(
+            87,
+            Logo,
+            ArtworkEdit::Set(image.clone()),
+            Some(cleared),
+            &EN,
+        )
         .unwrap();
     fs::remove_file(&image).unwrap();
     let managed = preview.artwork.logo.clone().unwrap();
@@ -473,16 +485,94 @@ fn artwork_previews_and_counts_follow_the_profile_even_after_metadata_edits() {
     assert_eq!(pending_count(preview), 3);
     let library = state.library.unwrap();
     let (library, reverted) = library
-        .edit_artwork(87, Hero, ArtworkEdit::Revert, &EN)
+        .edit_artwork(87, Hero, ArtworkEdit::Revert, state.selected_detail, &EN)
         .unwrap();
     assert_eq!(reverted.artwork.hero.as_ref(), Some(&custom));
     assert_eq!(reverted.artwork.logo.as_ref(), Some(&managed));
     assert_eq!(pending_count(&reverted), 2);
     let (_, reverted) = library
-        .edit_artwork(87, Logo, ArtworkEdit::Revert, &EN)
+        .edit_artwork(87, Logo, ArtworkEdit::Revert, Some(reverted), &EN)
         .unwrap();
     assert_eq!(pending_count(&reverted), 1);
     assert!(!managed.exists());
+}
+
+#[test]
+fn artwork_reuses_loaded_detail_and_updates_only_the_active_summary() {
+    let (temp, options) = fixture();
+    let state = editable(options);
+    let library = state.library.unwrap();
+    let other = library.profiles.summaries[1].clone();
+    let shard = library
+        .workspace
+        .store
+        .v42()
+        .unwrap()
+        .shard_path(shard_index_for_app(87));
+    fs::remove_file(shard).unwrap();
+    let image = temp.path().join("hero.png");
+    fs::write(&image, PNG).unwrap();
+
+    let (library, detail) = library
+        .edit_artwork(
+            87,
+            ArtworkSlot::Hero,
+            ArtworkEdit::Set(image),
+            state.selected_detail,
+            &EN,
+        )
+        .unwrap();
+    let summary = &library.profiles.summaries[0];
+    assert_eq!((summary.app_count, summary.enabled_app_count), (1, 1));
+    assert_eq!(library.profiles.summaries[1], other);
+    assert_eq!(
+        library.catalog.entries()[0].patch_state,
+        PatchState::Pending
+    );
+    assert_eq!(
+        detail.patch.as_ref(),
+        library.profiles.patches.apps.get(&87)
+    );
+    assert!(detail.artwork.hero.is_some());
+
+    let (library, detail) = library
+        .edit_artwork(
+            87,
+            ArtworkSlot::Hero,
+            ArtworkEdit::Revert,
+            Some(detail),
+            &EN,
+        )
+        .unwrap();
+    assert!(detail.patch.is_none());
+    assert_eq!(detail.artwork.hero, detail.official_artwork.hero);
+    assert_eq!(library.catalog.entries()[0].patch_state, PatchState::None);
+    assert_eq!(
+        library.profiles.summaries,
+        library.workspace.profiles.list_profiles().unwrap()
+    );
+}
+
+#[test]
+fn artwork_rejects_a_profile_changed_or_switched_during_selection() {
+    let (_temp, options) = fixture();
+    let state = editable(options);
+    let library = state.library.unwrap();
+    let store = &library.workspace.profiles;
+    let edit = || {
+        library
+            .clone()
+            .edit_artwork(87, ArtworkSlot::Hero, ArtworkEdit::Clear, None, &EN)
+    };
+    store.set_active_profile("preview").unwrap();
+    assert_eq!(edit().err().unwrap(), EN.profile_changed);
+    store.set_active_profile("default").unwrap();
+    store
+        .clear_artwork("default", 87, ArtworkSlot::Header)
+        .unwrap();
+    let updated = store.load_active_profile().unwrap();
+    assert_eq!(edit().err().unwrap(), EN.profile_changed);
+    assert_eq!(store.load_active_profile().unwrap(), updated);
 }
 
 #[test]
@@ -495,7 +585,7 @@ fn artwork_reload_respects_new_selections_and_the_modified_only_filter() {
     let library = state.library.as_ref().unwrap().clone();
     state.select_app(142);
     let (library, preview) = library
-        .edit_artwork(87, ArtworkSlot::Hero, ArtworkEdit::Set(image), &EN)
+        .edit_artwork(87, ArtworkSlot::Hero, ArtworkEdit::Set(image), None, &EN)
         .unwrap();
     assert!(preview.active_account.is_none());
     assert!(preview.artwork.hero.is_some());
@@ -514,7 +604,7 @@ fn artwork_reload_respects_new_selections_and_the_modified_only_filter() {
         .as_ref()
         .unwrap()
         .clone()
-        .edit_artwork(87, ArtworkSlot::Hero, ArtworkEdit::Revert, &EN)
+        .edit_artwork(87, ArtworkSlot::Hero, ArtworkEdit::Revert, None, &EN)
         .unwrap();
     state.finish_artwork(library, preview);
     assert!(ids(&state).is_empty());
@@ -529,9 +619,13 @@ fn invalid_image_preserves_the_active_profile_and_preview() {
     let path = temp.path().join("bad.png");
     fs::write(&path, b"corrupt").unwrap();
     let edit = || {
-        library
-            .clone()
-            .edit_artwork(87, ArtworkSlot::Hero, ArtworkEdit::Set(path.clone()), &EN)
+        library.clone().edit_artwork(
+            87,
+            ArtworkSlot::Hero,
+            ArtworkEdit::Set(path.clone()),
+            None,
+            &EN,
+        )
     };
     assert!(edit().is_err());
     fs::File::create(&path)
@@ -571,7 +665,7 @@ fn artwork_only_and_combined_review_apply_and_restore() {
         }
         let library = loaded(options).library.unwrap();
         let (library, detail) = library
-            .edit_artwork(87, ArtworkSlot::Hero, ArtworkEdit::Set(image), &EN)
+            .edit_artwork(87, ArtworkSlot::Hero, ArtworkEdit::Set(image), None, &EN)
             .unwrap();
         let ws = &library.workspace;
         let patches = &library.profiles.patches;

@@ -71,15 +71,99 @@ fn ingest_preserves_png_and_jpeg_converts_other_formats_and_drops_source_paths()
 }
 
 #[test]
+fn png_passthrough_requires_intact_chunks_and_a_final_iend() {
+    let temp = tempdir().unwrap();
+    let store = ManagedArtworkStore::new(temp.path());
+    let png = image_bytes(ImageFormat::Png);
+    let iend = png.len() - 12;
+    assert!(store.ingest_bytes(&png[..24]).is_err());
+    assert!(store.ingest_bytes(&png[..iend]).is_err());
+    assert!(store.ingest_bytes(&png[..iend + 9]).is_err());
+    assert!(
+        store
+            .ingest_bytes(&[&png[..33], &png[iend..]].concat())
+            .is_err()
+    );
+    assert!(
+        store
+            .ingest_bytes(&[png.as_slice(), b"extra"].concat())
+            .is_err()
+    );
+    let mut bad_crc = png.clone();
+    bad_crc[iend - 1] ^= 1;
+    assert!(store.ingest_bytes(&bad_crc).is_err());
+    let mut bad_length = png;
+    bad_length[iend..iend + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert!(store.ingest_bytes(&bad_length).is_err());
+    assert!(!temp.path().join("artwork").exists());
+}
+
+#[test]
+fn jpeg_passthrough_requires_complete_segments_and_unstuffed_eoi() {
+    let temp = tempdir().unwrap();
+    let store = ManagedArtworkStore::new(temp.path());
+    let jpeg = image_bytes(ImageFormat::Jpeg);
+    let scan = &jpeg[..jpeg.len() - 2];
+    assert!(store.ingest_bytes(scan).is_err());
+    // Neither a stuffed FF followed by D9 nor an EOI inside a segment ends the scan.
+    for suffix in [
+        &[0xff, 0x00, 0xd9][..],
+        &[0xff, 0xd0, 0xff],
+        &[0xff, 0xe1, 0x00, 0x04, 0xff, 0xd9],
+        &[0xff, 0xe1, 0x00, 0x20, 0xff, 0xd9],
+        &[0xff, 0xda, 0x00, 0x01, 0xff, 0xd9],
+    ] {
+        assert!(store.ingest_bytes(&[scan, suffix].concat()).is_err());
+    }
+    assert!(!temp.path().join("artwork").exists());
+}
+
+#[test]
+fn passthrough_enforces_dimension_and_decoded_size_limits() {
+    let temp = tempdir().unwrap();
+    let store = ManagedArtworkStore::new(temp.path());
+    let mut png = image_bytes(ImageFormat::Png);
+    for (width, height) in [(0u32, 1u32), (16385, 1), (1, 16385), (16384, 16384)] {
+        png[16..20].copy_from_slice(&width.to_be_bytes());
+        png[20..24].copy_from_slice(&height.to_be_bytes());
+        let crc = crc32fast::hash(&png[12..29]);
+        png[29..33].copy_from_slice(&crc.to_be_bytes());
+        assert!(store.ingest_bytes(&png).is_err());
+    }
+    let mut jpeg = image_bytes(ImageFormat::Jpeg);
+    let sof = jpeg.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
+    jpeg[sof + 5..sof + 7].copy_from_slice(&16385u16.to_be_bytes());
+    assert!(store.ingest_bytes(&jpeg).is_err());
+    assert!(!temp.path().join("artwork").exists());
+}
+
+#[test]
+fn bundle_verification_decodes_pixels_even_with_matching_hash_and_crc() {
+    use sha2::{Digest, Sha256};
+
+    let mut png = image_bytes(ImageFormat::Png);
+    let idat = png.windows(4).position(|w| w == b"IDAT").unwrap();
+    let len = u32::from_be_bytes(png[idat - 4..idat].try_into().unwrap()) as usize;
+    let crc_offset = idat + 4 + len;
+    // Reserved DEFLATE block type, following the two-byte zlib header.
+    png[idat + 6] |= 0b110;
+    let crc = crc32fast::hash(&png[idat..crc_offset]);
+    png[crc_offset..crc_offset + 4].copy_from_slice(&crc.to_be_bytes());
+    let hash: String = Sha256::digest(&png)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert!(matches!(
+        crate::artwork::verify_image(&png, &hash, ArtworkFormat::Png),
+        Err(CoreError::Image(_))
+    ));
+}
+
+#[test]
 fn reject_corruption_oversize_invalid_dimensions_and_unsafe_hashes() {
     let temp = tempdir().unwrap();
     let store = ManagedArtworkStore::new(temp.path());
     assert!(store.ingest_bytes(b"not an image").is_err());
-    assert!(
-        store
-            .ingest_bytes(&image_bytes(ImageFormat::Png)[..24])
-            .is_err()
-    );
     let large = temp.path().join("large");
     fs::File::create(&large)
         .unwrap()
@@ -101,6 +185,11 @@ fn reject_corruption_oversize_invalid_dimensions_and_unsafe_hashes() {
         "../unsafe".into(),
     ] {
         assert!(store.asset_path(&hash, ArtworkFormat::Png).is_err());
+        assert!(
+            store
+                .existing_asset_path(&hash, ArtworkFormat::Png)
+                .is_err()
+        );
         patches.set_artwork(
             1,
             Hero,
@@ -126,6 +215,28 @@ fn reject_corruption_oversize_invalid_dimensions_and_unsafe_hashes() {
         );
         assert!(patches.validate().is_err());
     }
+}
+
+#[test]
+fn artwork_edit_does_not_collect_assets_if_another_profile_cannot_be_read() {
+    let temp = tempdir().unwrap();
+    let profiles = ProfileStore::open(temp.path()).unwrap();
+    profiles.ensure_initialized().unwrap();
+    let source = temp.path().join("image.png");
+    fs::write(&source, image_bytes(ImageFormat::Png)).unwrap();
+    let patch = profiles
+        .set_artwork_from_file("default", 286, Hero, &source)
+        .unwrap();
+    let ArtworkPatch::Set { sha256, format, .. } = patch else {
+        panic!()
+    };
+    profiles.clone_profile("default", "other", None).unwrap();
+    fs::write(profiles.profile_path("other").unwrap(), b"{").unwrap();
+    assert!(profiles.revert_artwork("default", 286, Hero).is_err());
+    profiles
+        .artwork_store()
+        .verify_asset(&sha256, format)
+        .unwrap();
 }
 
 #[test]
@@ -383,9 +494,13 @@ fn missing_or_corrupt_managed_assets_abort_combined_changes_before_any_write() {
     let (hash, format) = p.referenced_artwork_assets().pop_first().unwrap();
     let asset = assets.asset_path(&hash, format).unwrap();
     fs::write(&asset, b"corrupt").unwrap();
+    // Previews only check that the managed path is safe. Plans must still hash it.
+    let detail = ws.load_app_detail(286, &p).unwrap().unwrap();
+    assert_eq!(detail.artwork.hero.as_ref(), Some(&asset));
     for missing in [false, true] {
         if missing {
             fs::remove_file(&asset).unwrap();
+            assert!(ws.load_app_detail(286, &p).is_err());
         }
         assert!(ws.plan_apply(&p).is_err());
         assert!(ws.apply_patches(&p, &options()).is_err());
@@ -410,6 +525,7 @@ fn neither_managed_images_nor_grid_writes_follow_symlinks() {
     let external = temp.path().join("outside.png");
     fs::rename(&path, &external).unwrap();
     symlink(&external, &path).unwrap();
+    assert!(assets.existing_asset_path(&hash, format).is_err());
     assert!(assets.verify_asset(&hash, format).is_err());
     fs::remove_file(&path).unwrap();
     assets.ingest_bytes(&bytes).unwrap();

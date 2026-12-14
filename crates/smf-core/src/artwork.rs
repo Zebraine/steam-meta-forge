@@ -150,6 +150,7 @@ pub(crate) fn slot_change(
     appid: u32,
     slot: ArtworkSlot,
     patch: &ArtworkPatch,
+    managed_path: Option<&Path>,
 ) -> Result<Option<ArtworkPlannedChange>, CoreError> {
     let mut existing_files = Vec::new();
     for filename in slot.grid_filenames(appid) {
@@ -161,11 +162,17 @@ pub(crate) fn slot_change(
     let target_path = match patch {
         ArtworkPatch::Set { sha256, format, .. } => {
             let target = grid.join(slot.grid_filename(appid, *format));
-            if existing_files == std::slice::from_ref(&target)
-                && target.metadata()?.len() <= MAX_IMAGE_BYTES
-                && store::digest(&fs::read(&target)?) == *sha256
-            {
-                return Ok(None);
+            if existing_files == std::slice::from_ref(&target) {
+                let len = target.metadata()?.len();
+                if len <= MAX_IMAGE_BYTES
+                    && managed_path
+                        .map(fs::metadata)
+                        .transpose()?
+                        .is_none_or(|m| m.len() == len)
+                    && store::digest(&fs::read(&target)?) == *sha256
+                {
+                    return Ok(None);
+                }
             }
             Some(target)
         }
@@ -194,10 +201,11 @@ fn plan_app_artwork(
 ) -> Result<Vec<ArtworkPlannedChange>, CoreError> {
     let mut changes = Vec::new();
     for (&slot, patch) in &app.artwork {
-        if let ArtworkPatch::Set { sha256, format, .. } = patch {
-            store.verify_asset(sha256, *format)?;
-        }
-        if let Some(change) = slot_change(grid, app.appid, slot, patch)? {
+        let managed_path = match patch {
+            ArtworkPatch::Set { sha256, format, .. } => Some(store.verify_asset(sha256, *format)?),
+            ArtworkPatch::Clear => None,
+        };
+        if let Some(change) = slot_change(grid, app.appid, slot, patch, managed_path.as_deref())? {
             changes.push(change);
         }
     }
@@ -305,7 +313,7 @@ impl ArtworkPreview {
                     let store = store.ok_or_else(|| {
                         CoreError::InvalidSetting("managed artwork requires a profile".into())
                     })?;
-                    *path = Some(store.verify_asset(sha256, *format)?);
+                    *path = Some(store.existing_asset_path(sha256, *format)?);
                 }
                 Some(ArtworkPatch::Clear) => {}
                 None => {
@@ -316,7 +324,8 @@ impl ArtworkPreview {
             }
             if let Some(grid) = grid
                 && let Some(override_patch) = patch.and_then(|p| p.artwork.get(&slot))
-                && let Some(change) = slot_change(grid, appid, slot, override_patch)?
+                && let Some(change) =
+                    slot_change(grid, appid, slot, override_patch, path.as_deref())?
             {
                 pending_artwork_changes.push(change);
             }

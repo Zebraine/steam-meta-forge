@@ -6,7 +6,7 @@ use std::{
 use serde::Serialize;
 
 use crate::{
-    AppInfoStore, CoreError, PatchSet, SteamLibraryIndex, V42Store, VdfValue,
+    AppDetail, AppInfoStore, AppPatch, CoreError, PatchSet, SteamLibraryIndex, V42Store, VdfValue,
     metadata::{company, launch_maps},
     resolve_app_icon,
 };
@@ -42,6 +42,20 @@ pub struct AppCatalogEntry {
 }
 
 impl AppCatalogEntry {
+    fn update_patch_state(
+        &mut self,
+        patch: Option<&AppPatch>,
+        pending: impl FnOnce(&AppPatch) -> bool,
+    ) {
+        self.patch_op_count = patch.map_or(0, AppPatch::patch_count);
+        self.patch_state = match patch {
+            None => PatchState::None,
+            Some(patch) if !patch.enabled => PatchState::Disabled,
+            Some(patch) if !patch.artwork.is_empty() && pending(patch) => PatchState::Pending,
+            Some(_) => PatchState::Enabled,
+        };
+    }
+
     pub fn display_name(&self) -> Option<&str> {
         self.localized_name.as_deref().or(self.name.as_deref())
     }
@@ -233,28 +247,31 @@ impl AppCatalog {
         let mut pending = patches.apps.iter().peekable();
         for entry in &mut self.entries {
             while pending.next_if(|&(&id, _)| id < entry.appid).is_some() {}
-            let (state, count) = match pending.next_if(|&(&id, _)| id == entry.appid) {
-                Some((_, patch)) => (
-                    if !patch.enabled {
-                        PatchState::Disabled
-                    } else if patch.artwork.iter().any(|(&slot, artwork)| {
-                        self.grid_dir.as_deref().is_none_or(|grid| {
-                            !matches!(
-                                crate::artwork::slot_change(grid, patch.appid, slot, artwork),
-                                Ok(None)
-                            )
-                        })
-                    }) {
-                        PatchState::Pending
-                    } else {
-                        PatchState::Enabled
-                    },
-                    patch.patch_count(),
-                ),
-                None => (PatchState::None, 0),
-            };
-            entry.patch_state = state;
-            entry.patch_op_count = count;
+            let patch = pending
+                .next_if(|&(&id, _)| id == entry.appid)
+                .map(|(_, p)| p);
+            entry.update_patch_state(patch, |patch| {
+                self.grid_dir.as_deref().is_none_or(|grid| {
+                    patch.artwork.iter().any(|(&slot, artwork)| {
+                        !matches!(
+                            crate::artwork::slot_change(grid, patch.appid, slot, artwork, None),
+                            Ok(None)
+                        )
+                    })
+                })
+            });
+        }
+    }
+
+    // A single artwork edit already compared the grid files while resolving the preview.
+    pub fn refresh_artwork_state(&mut self, detail: &AppDetail) {
+        if let Ok(index) = self
+            .entries
+            .binary_search_by_key(&detail.appid, |e| e.appid)
+        {
+            self.entries[index].update_patch_state(detail.patch.as_ref(), |_| {
+                detail.active_account.is_none() || !detail.pending_artwork_changes.is_empty()
+            });
         }
     }
 

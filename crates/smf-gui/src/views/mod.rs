@@ -5,7 +5,7 @@ mod shortcuts;
 mod sidebar;
 mod top_bar;
 
-use std::{path::PathBuf, time::Duration};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use gpui_kit::{
     component::{
@@ -63,6 +63,7 @@ pub struct LibraryBrowser {
     _search_events: Subscription,
     _process_watch: Task<()>,
     detail_task: Option<Task<()>>,
+    picking_artwork: bool,
     list_scroll: UniformListScrollHandle,
     detail_scroll: ScrollHandle,
     raw_scroll: UniformListScrollHandle,
@@ -125,6 +126,7 @@ impl LibraryBrowser {
             _search_events: events,
             _process_watch: watch,
             detail_task: None,
+            picking_artwork: false,
             list_scroll: UniformListScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
             raw_scroll: UniformListScrollHandle::new(),
@@ -210,52 +212,71 @@ impl LibraryBrowser {
     }
 
     fn modify_artwork(&mut self, slot: ArtworkSlot, cx: &mut Context<Self>) {
+        let (Some(library), Some(appid)) = (&self.state.library, self.state.selected_appid) else {
+            return;
+        };
+        if self.picking_artwork || self.state.loading.is_some() || self.modal.is_some() {
+            return;
+        }
+        self.picking_artwork = true;
+        let patches = library.profiles.patches.clone();
         let picker = prompt_file(self.strings.choose_image, self.strings, cx);
-        self.edit_artwork(
-            slot,
-            async move { Ok(picker.await?.map(ArtworkEdit::Set)) },
-            cx,
-        );
+        cx.spawn(async move |view, cx| {
+            let selection = picker.await;
+            _ = view.update(cx, |view, cx| {
+                view.picking_artwork = false;
+                // Never apply a delayed picker result to another app or profile.
+                if view.state.selected_appid != Some(appid)
+                    || view
+                        .state
+                        .library
+                        .as_ref()
+                        .is_none_or(|library| !Arc::ptr_eq(&patches, &library.profiles.patches))
+                {
+                    return;
+                }
+                match selection {
+                    Ok(Some(path)) => view.edit_artwork(slot, ArtworkEdit::Set(path), cx),
+                    Ok(None) => {}
+                    Err(error) => {
+                        view.editors.artwork_timer = None;
+                        view.editors.artwork_feedback = Some(Err(error));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
-    fn edit_artwork(
-        &mut self,
-        slot: ArtworkSlot,
-        action: impl Future<Output = Result<Option<ArtworkEdit>, String>> + 'static,
-        cx: &mut Context<Self>,
-    ) {
+    fn edit_artwork(&mut self, slot: ArtworkSlot, edit: ArtworkEdit, cx: &mut Context<Self>) {
         let (Some(library), Some(appid)) = (self.state.library.clone(), self.state.selected_appid)
         else {
             return;
         };
-        if self.state.loading.is_some() || self.modal.is_some() {
+        if self.picking_artwork || self.state.loading.is_some() || self.modal.is_some() {
             return;
         }
+        let detail = self.state.selected_detail.clone();
         self.state.start_loading(Loading::Artwork);
         self.editors.artwork_timer = None;
         self.editors.artwork_feedback = None;
         cx.notify();
         let s = self.strings;
         cx.spawn(async move |view, cx| {
-            let result = match action.await {
-                Ok(Some(edit)) => cx
-                    .background_spawn(async move { library.edit_artwork(appid, slot, edit, s) })
-                    .await
-                    .map(Some),
-                Ok(None) => Ok(None),
-                Err(error) => Err(error),
-            };
+            let result = cx
+                .background_spawn(async move { library.edit_artwork(appid, slot, edit, detail, s) })
+                .await;
             _ = view.update(cx, |view, cx| {
                 view.state.loading = None;
                 cx.notify();
                 match result {
-                    Ok(None) => {}
                     Err(error) => {
                         if view.state.selected_appid == Some(appid) {
                             view.editors.artwork_feedback = Some(Err(error));
                         }
                     }
-                    Ok(Some((library, detail))) => {
+                    Ok((library, detail)) => {
                         let previous = view.state.selected_appid;
                         view.state.finish_artwork(library, detail);
                         view.reveal_selection();
@@ -268,7 +289,6 @@ impl LibraryBrowser {
                         }
                         // Keep unrelated drafts and the scroll position while replacing the preview.
                         view.detail_task = None;
-                        view.artwork_cache = RetainAllImageCache::new(cx);
                         view.editors.artwork_feedback = Some(Ok(()));
                         view.editors.artwork_timer = Some(cx.spawn(async |view, cx| {
                             cx.background_executor().timer(Duration::from_secs(3)).await;

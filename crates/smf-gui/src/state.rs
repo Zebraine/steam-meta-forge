@@ -35,6 +35,18 @@ pub struct Profiles {
 }
 
 impl Profiles {
+    pub fn set_patches(&mut self, patches: PatchSet) {
+        if let Some(summary) = self
+            .summaries
+            .iter_mut()
+            .find(|s| s.id == self.active_profile_id)
+        {
+            summary.app_count = patches.apps.len();
+            summary.enabled_app_count = patches.apps.values().filter(|p| p.enabled).count();
+        }
+        self.patches = Arc::new(patches);
+    }
+
     pub fn ensure_current(&self, store: &ProfileStore, s: &Strings) -> Result<(), String> {
         let id = &self.active_profile_id;
         if store.active_profile_id().map_err(|e| s.error(&e))? != *id
@@ -159,12 +171,8 @@ impl GuiState {
         detail.custom_grid = preview.custom_grid;
         detail.pending_artwork_changes = preview.pending_artwork_changes;
         detail.effective_vdf = effective;
-        if let Some(summary) = profiles.summaries.iter_mut().find(|s| &s.id == id) {
-            summary.app_count = updated.apps.len();
-            summary.enabled_app_count = updated.apps.values().filter(|p| p.enabled).count();
-        }
         Arc::make_mut(&mut library.catalog).refresh_patch_states(&updated);
-        profiles.patches = Arc::new(updated);
+        profiles.set_patches(updated);
         self.refilter(false);
         Ok(true)
     }
@@ -192,7 +200,10 @@ impl GuiState {
     pub fn finish_artwork(&mut self, snapshot: LibrarySnapshot, detail: AppDetail) {
         self.library = Some(snapshot);
         self.loading = None;
-        self.refilter(false);
+        // Only patch-based filtering and ordering can change after an artwork edit.
+        if self.filter.modified_only || self.filter.sort_by == CatalogSort::ModifiedFirst {
+            self.refilter(false);
+        }
         // A new selection made during ingestion owns its own detail task and drafts.
         if self.selected_appid == Some(detail.appid) {
             self.selected_detail = Some(detail);

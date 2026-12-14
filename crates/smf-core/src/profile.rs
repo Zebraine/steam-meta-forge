@@ -126,6 +126,12 @@ pub struct ProfileStore {
     root: PathBuf,
 }
 
+pub enum ArtworkEdit {
+    Set(PathBuf),
+    Clear,
+    Revert,
+}
+
 impl ProfileStore {
     pub fn open(config_root: impl AsRef<Path>) -> Result<Self, CoreError> {
         let store = Self {
@@ -147,8 +153,6 @@ impl ProfileStore {
         ManagedArtworkStore::new(&self.root)
     }
 
-    // Keep ingestion and publication under one lock so another save cannot
-    // collect a new image before its profile references it.
     pub fn set_artwork_from_file(
         &self,
         id: &str,
@@ -156,52 +160,91 @@ impl ProfileStore {
         slot: ArtworkSlot,
         source: &Path,
     ) -> Result<ArtworkPatch, CoreError> {
-        self.edit_artwork(id, |patches| {
-            let patch = self.artwork_store().ingest_file(source)?;
-            patches.set_artwork(appid, slot, patch.clone());
-            Ok(patch)
-        })
+        let patches = self.edit_artwork(id, appid, slot, ArtworkEdit::Set(source.to_owned()))?;
+        Ok(patches.apps[&appid].artwork[&slot].clone())
     }
 
     pub fn clear_artwork(&self, id: &str, appid: u32, slot: ArtworkSlot) -> Result<(), CoreError> {
-        self.edit_artwork(id, |patches| {
-            patches.set_artwork(appid, slot, ArtworkPatch::Clear);
-            Ok(())
-        })
+        self.edit_artwork(id, appid, slot, ArtworkEdit::Clear)
+            .map(drop)
     }
 
     pub fn revert_artwork(&self, id: &str, appid: u32, slot: ArtworkSlot) -> Result<(), CoreError> {
-        self.edit_artwork(id, |patches| {
-            patches.revert_artwork(appid, slot);
-            Ok(())
-        })
+        self.edit_artwork(id, appid, slot, ArtworkEdit::Revert)
+            .map(drop)
     }
 
-    fn edit_artwork<T>(
+    fn edit_artwork(
         &self,
         id: &str,
-        edit: impl FnOnce(&mut PatchSet) -> Result<T, CoreError>,
-    ) -> Result<T, CoreError> {
+        appid: u32,
+        slot: ArtworkSlot,
+        edit: ArtworkEdit,
+    ) -> Result<PatchSet, CoreError> {
         let _lock = self.lock()?;
-        let mut patches = self.load_profile(id)?;
-        let value = edit(&mut patches)?;
+        self.write_artwork(id, self.load_profile(id)?, appid, slot, edit)
+    }
+
+    /// Return the saved profile, or None if the caller's active snapshot is stale.
+    pub fn edit_active_artwork(
+        &self,
+        id: &str,
+        expected: &PatchSet,
+        appid: u32,
+        slot: ArtworkSlot,
+        edit: ArtworkEdit,
+    ) -> Result<Option<PatchSet>, CoreError> {
+        let _lock = self.lock()?;
+        if self.active_profile_id()? != id {
+            return Ok(None);
+        }
+        let patches = self.load_profile(id)?;
+        if patches != *expected {
+            return Ok(None);
+        }
+        self.write_artwork(id, patches, appid, slot, edit).map(Some)
+    }
+
+    // Keep ingestion and publication under one lock so another save cannot
+    // collect a new image before its profile references it.
+    fn write_artwork(
+        &self,
+        id: &str,
+        mut patches: PatchSet,
+        appid: u32,
+        slot: ArtworkSlot,
+        edit: ArtworkEdit,
+    ) -> Result<PatchSet, CoreError> {
+        match edit {
+            ArtworkEdit::Set(source) => {
+                let patch = self.artwork_store().ingest_file(&source)?;
+                patches.set_artwork(appid, slot, patch);
+            }
+            ArtworkEdit::Clear => patches.set_artwork(appid, slot, ArtworkPatch::Clear),
+            ArtworkEdit::Revert => patches.revert_artwork(appid, slot),
+        }
         let result = self.write_profile(id, &patches, true);
-        self.gc_artwork()?;
+        // A failed write leaves the previous on-disk references authoritative.
+        self.gc_artwork(result.is_ok().then_some((id, &patches)))?;
         result?;
-        Ok(value)
+        Ok(patches)
     }
 
     // Call only under .profiles.lock. Do not collect anything unless all
     // profiles (including disabled patches) could be read successfully.
-    fn gc_artwork(&self) -> Result<(), CoreError> {
+    fn gc_artwork(&self, saved: Option<(&str, &PatchSet)>) -> Result<(), CoreError> {
         if !self.root.join("artwork").try_exists()? {
             return Ok(());
         }
         let mut keep = BTreeSet::new();
         for id in self.profile_ids()? {
-            keep.extend(
-                PatchSet::load_from_file(&self.profile_path(&id)?)?.referenced_artwork_assets(),
-            );
+            if let Some((_, patches)) = saved.filter(|(saved_id, _)| *saved_id == id) {
+                keep.extend(patches.referenced_artwork_assets());
+            } else {
+                keep.extend(
+                    PatchSet::load_from_file(&self.profile_path(&id)?)?.referenced_artwork_assets(),
+                );
+            }
         }
         self.artwork_store().gc_unreferenced(&keep)?;
         Ok(())
@@ -363,7 +406,7 @@ impl ProfileStore {
     pub fn save_profile(&self, id: &str, patches: &PatchSet) -> Result<(), CoreError> {
         let _lock = self.lock()?;
         self.write_profile(id, patches, true)?;
-        self.gc_artwork()
+        self.gc_artwork(Some((id, patches)))
     }
 
     // Called under the store lock. A broken link also counts as an occupied name.
@@ -453,7 +496,7 @@ impl ProfileStore {
             )));
         }
         fs::remove_file(path)?;
-        self.gc_artwork()
+        self.gc_artwork(None)
     }
 
     pub fn export_profile(&self, id: &str, dest: &Path) -> Result<(), CoreError> {
@@ -481,7 +524,7 @@ impl ProfileStore {
             }
             self.write_profile(id, &patches, overwrite)
         })();
-        self.gc_artwork()?;
+        self.gc_artwork(None)?;
         result?;
         Ok(patches)
     }

@@ -1,4 +1,4 @@
-use std::{future::ready, path::Path};
+use std::path::Path;
 
 use gpui_kit::{
     component::{Disableable, IconName, button::ButtonVariants, h_flex, tooltip::Tooltip, v_flex},
@@ -185,7 +185,7 @@ impl LibraryBrowser {
                             .disabled(busy)
                             .tooltip(s.clear_artwork_hint)
                             .on_click(cx.listener(move |view, _, _, cx| {
-                                view.edit_artwork(slot, ready(Ok(Some(ArtworkEdit::Clear))), cx)
+                                view.edit_artwork(slot, ArtworkEdit::Clear, cx)
                             })),
                     )
                 },
@@ -202,7 +202,7 @@ impl LibraryBrowser {
                             .disabled(busy)
                             .tooltip(s.revert_artwork_hint)
                             .on_click(cx.listener(move |view, _, _, cx| {
-                                view.edit_artwork(slot, ready(Ok(Some(ArtworkEdit::Revert))), cx)
+                                view.edit_artwork(slot, ArtworkEdit::Revert, cx)
                             })),
                     )
                 },

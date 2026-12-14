@@ -1,11 +1,9 @@
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::Path, sync::Arc};
 
+pub use smf_core::profile::ArtworkEdit;
 use smf_core::{
-    AppDetail, ApplyOptions, ApplyPlan, ApplyReport, ArtworkSlot, CoreError, PatchSet,
-    ProfileStore, SmfWorkspace, validate_profile_id,
+    AppDetail, ApplyOptions, ApplyPlan, ApplyReport, ArtworkPreview, ArtworkSlot, CoreError,
+    PatchSet, ProfileStore, SmfWorkspace, validate_profile_id,
 };
 
 use crate::{
@@ -14,12 +12,6 @@ use crate::{
     state::{LibrarySnapshot, Profiles},
 };
 
-pub enum ArtworkEdit {
-    Set(PathBuf),
-    Clear,
-    Revert,
-}
-
 impl LibrarySnapshot {
     // Keep image decoding, asset verification and the catalog's grid checks off the UI thread.
     pub fn edit_artwork(
@@ -27,26 +19,41 @@ impl LibrarySnapshot {
         appid: u32,
         slot: ArtworkSlot,
         edit: ArtworkEdit,
+        selected_detail: Option<AppDetail>,
         s: &Strings,
     ) -> Result<(Self, AppDetail), String> {
         let store = &self.workspace.profiles;
         let id = &self.profiles.active_profile_id;
-        self.profiles.ensure_current(store, s)?;
-        match edit {
-            ArtworkEdit::Set(path) => store
-                .set_artwork_from_file(id, appid, slot, &path)
-                .map(|_| ()),
-            ArtworkEdit::Clear => store.clear_artwork(id, appid, slot),
-            ArtworkEdit::Revert => store.revert_artwork(id, appid, slot),
-        }
-        .map_err(|e| s.error(&e))?;
-        self.profiles = load_profiles(store, None).map_err(|e| s.error(&e))?;
-        Arc::make_mut(&mut self.catalog).refresh_patch_states(&self.profiles.patches);
-        let detail = self
-            .workspace
-            .load_app_detail(appid, &self.profiles.patches)
+        let patches = store
+            .edit_active_artwork(id, &self.profiles.patches, appid, slot, edit)
             .map_err(|e| s.error(&e))?
-            .ok_or(s.cache_missing)?;
+            .ok_or(s.profile_changed)?;
+        let detail = if let Some(mut detail) = selected_detail.filter(|d| d.appid == appid) {
+            // Artwork edits leave the effective VDF and its official artwork unchanged.
+            let patch = patches.apps.get(&appid);
+            let preview = ArtworkPreview::resolve(
+                appid,
+                detail.official_artwork,
+                detail.active_account,
+                patch,
+                Some(&store.artwork_store()),
+            )
+            .map_err(|e| s.error(&e))?;
+            detail.patch = patch.cloned();
+            detail.artwork = preview.artwork;
+            detail.official_artwork = preview.official_artwork;
+            detail.active_account = preview.active_account;
+            detail.custom_grid = preview.custom_grid;
+            detail.pending_artwork_changes = preview.pending_artwork_changes;
+            detail
+        } else {
+            self.workspace
+                .load_app_detail(appid, &patches)
+                .map_err(|e| s.error(&e))?
+                .ok_or(s.cache_missing)?
+        };
+        self.profiles.set_patches(patches);
+        Arc::make_mut(&mut self.catalog).refresh_artwork_state(&detail);
         Ok((self, detail))
     }
 }
