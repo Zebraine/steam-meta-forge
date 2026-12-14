@@ -341,6 +341,96 @@ fn entry(id: &str) -> LaunchEntry {
 }
 
 #[test]
+fn oslist_parsing_keeps_first_spelling_and_order() {
+    let tokens = parse_oslist_tokens(" , LiNuX ,osx , WINDOWS,linux, OSX , ,macos, ");
+    assert_eq!(tokens, ["LiNuX", "osx", "WINDOWS", "macos"]);
+    assert!(oslist_contains(&tokens, "Linux"));
+    assert!(!oslist_contains(&tokens, "win"));
+    assert!(parse_oslist_tokens(" , , ").is_empty());
+}
+
+#[test]
+fn oslist_toggle_and_remove_preserve_other_tokens() {
+    let mut tokens = parse_oslist_tokens("osx,Windows,linux");
+    toggle_oslist_token(&mut tokens, "windows");
+    assert_eq!(tokens, ["osx", "linux"]);
+    toggle_oslist_token(&mut tokens, "windows");
+    assert_eq!(tokens, ["osx", "linux", "windows"]);
+    remove_oslist_token(&mut tokens, 1);
+    remove_oslist_token(&mut tokens, 2);
+    assert_eq!(tokens, ["osx", "windows"]);
+    remove_oslist_token(&mut tokens, 0);
+    toggle_oslist_token(&mut tokens, "WINDOWS");
+    assert!(tokens.is_empty());
+}
+
+#[test]
+fn oslist_commits_and_serializes_custom_drafts_without_duplicates() {
+    let mut tokens = parse_oslist_tokens("linux");
+    commit_oslist_input(&mut tokens, " LINUX, osx, ,OSX,CustomOS,");
+    assert_eq!(tokens, ["linux", "osx", "CustomOS"]);
+    let saved = serialize_oslist(&tokens, " osx, windows, WINDOWS ");
+    assert_eq!(saved, "linux,osx,CustomOS,windows");
+    assert_eq!(serialize_oslist(&tokens, ""), "linux,osx,CustomOS");
+    assert_eq!(serialize_oslist(&parse_oslist_tokens(&saved), ""), saved);
+    assert_eq!(serialize_oslist(&[], " , "), "");
+}
+
+#[test]
+fn oslist_labels_only_format_known_platforms() {
+    assert_eq!(oslist_display_label("WINDOWS"), "Windows");
+    assert_eq!(oslist_display_label("LiNuX"), "Linux");
+    assert_eq!(oslist_display_label("macos"), "macOS");
+    assert_eq!(oslist_display_label("osx"), "osx");
+    assert_eq!(oslist_display_label("CustomOS"), "CustomOS");
+}
+
+#[test]
+fn untouched_oslist_saves_verbatim_without_a_patch() {
+    for raw in [
+        None,
+        Some(""),
+        Some("macos,windows,linux"),
+        Some(" osx ,LiNuX, linux,, "),
+    ] {
+        let original = LaunchEntry {
+            oslist: raw.map(String::from),
+            ..entry("0")
+        };
+        let tokens = parse_oslist_tokens(raw.unwrap_or_default());
+        let mut values = launch_values(&original).map(String::from);
+        values[OS_LIST].clear();
+        let saved = launch_from_values(&original, values, &tokens, false);
+        assert_eq!(saved, original);
+
+        let mut patches = PatchSet::default();
+        let mut app = detail(&patches);
+        app.metadata.launch_entries.push(original);
+        save_launch_entries(&mut patches, &app, vec![saved]);
+        assert!(patches.apps.is_empty());
+    }
+}
+
+#[test]
+fn oslist_save_includes_uncommitted_input_and_respects_clear() {
+    let original = LaunchEntry {
+        oslist: Some(" Linux, LINUX ".into()),
+        ..entry("0")
+    };
+    let save = |tokens: &[String], draft: &str, dirty| {
+        let mut values = launch_values(&original).map(String::from);
+        values[OS_LIST] = draft.into();
+        values[1] = "other-game".into();
+        launch_from_values(&original, values, tokens, dirty).oslist
+    };
+    let tokens = parse_oslist_tokens(original.oslist.as_deref().unwrap());
+    assert_eq!(save(&tokens, "  ", false), original.oslist);
+    assert_eq!(save(&tokens, " osx ", false).as_deref(), Some("Linux,osx"));
+    assert_eq!(save(&tokens, "", true).as_deref(), Some("Linux"));
+    assert_eq!(save(&[], "", true), None);
+}
+
+#[test]
 fn platform_filter_accepts_unrestricted_entries_and_exact_steam_tokens() {
     for target in ["linux", "macos", "windows"] {
         for list in [None, Some(""), Some("  \t")] {
@@ -480,7 +570,7 @@ fn launch_edits_preserve_unknown_fields_and_validate_before_replacing() {
         .unwrap();
     first.arguments = Some(String::new());
     assert_eq!(
-        launch_from_values(&first, launch_values(&first).map(String::from)),
+        launch_from_values(&first, launch_values(&first).map(String::from), &[], false),
         first
     );
     let mut entries = vec![first.clone(), entry("2")];

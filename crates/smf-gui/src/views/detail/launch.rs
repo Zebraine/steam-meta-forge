@@ -3,6 +3,7 @@ use gpui_kit::{
         Disableable, IconName, Sizable,
         button::{Button, ButtonVariants},
         h_flex,
+        input::Input,
         menu::{DropdownMenu, PopupMenuItem},
         v_flex,
     },
@@ -13,13 +14,14 @@ use smf_core::{AppDetail, LaunchEntry, PatchOp};
 
 use crate::{
     editor::{
-        current_steam_platform, editable_metadata, format_launch_picked_path, launch_from_values,
-        launch_game_dir, launch_rows, launch_values, move_launch_entry, next_launch_id,
-        remove_launch_entry, revert_launch_entries, save_launch_entries, upsert_launch_entry,
+        OS_LIST, current_steam_platform, editable_metadata, format_launch_picked_path,
+        launch_from_values, launch_game_dir, launch_rows, launch_values, move_launch_entry,
+        next_launch_id, oslist_contains, oslist_display_label, remove_launch_entry,
+        revert_launch_entries, save_launch_entries, upsert_launch_entry,
     },
     views::{
         LibraryBrowser,
-        forms::{LaunchForm, button},
+        forms::{LaunchForm, OsListEdit, button, labeled_input},
         icon, prompt_path,
     },
 };
@@ -50,7 +52,7 @@ impl LibraryBrowser {
                     }
                 }
             };
-            self.editors.launch = Some(LaunchForm::new(index, entry, window, cx));
+            self.editors.launch = Some(LaunchForm::new(index, entry, self.strings, window, cx));
         }
         cx.notify();
     }
@@ -75,7 +77,12 @@ impl LibraryBrowser {
             return;
         };
         let index = form.index;
-        let entry = launch_from_values(&form.original, form.fields.each_ref().map(|f| f.value(cx)));
+        let entry = launch_from_values(
+            &form.original,
+            form.fields.each_ref().map(|f| f.value(cx)),
+            &form.oslist_tokens,
+            form.oslist_dirty,
+        );
         let s = self.strings;
         self.update_launch(cx, |entries| upsert_launch_entry(s, entries, index, entry));
     }
@@ -146,8 +153,7 @@ impl LibraryBrowser {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let s = self.strings;
-        let input = form.fields[field].input_state();
-        let input_id = input.entity_id();
+        let input_id = form.fields[field].input_state().entity_id();
         let trigger = || Button::new(("launch-field", input_id)).small().ghost();
         if matches!(field, EXECUTABLE | WORKING_DIR) {
             let prompt = if field == WORKING_DIR {
@@ -171,7 +177,6 @@ impl LibraryBrowser {
             return None;
         }
         let view = cx.weak_entity();
-        let input = input.clone();
         Some(
             trigger()
                 .icon(IconName::ChevronDown)
@@ -182,31 +187,124 @@ impl LibraryBrowser {
                     s.choose_preset
                 ))
                 .dropdown_menu(move |mut menu, _, cx| {
-                    let current = input.read(cx).value();
+                    let Some(browser) = view.upgrade() else {
+                        return menu;
+                    };
+                    let Some(form) = &browser.read(cx).editors.launch else {
+                        return menu;
+                    };
+                    let current = form.fields[field].input_state().read(cx).value();
                     menu = menu.scrollable(true).max_h(px(340.));
                     for (value, label) in s.launch_presets(field) {
                         let view = view.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(label)
-                                .checked(current.as_str() == value)
-                                .on_click(move |_, window, cx| {
-                                    _ = view.update(cx, |view, cx| {
-                                        if let Some(form) = &mut view.editors.launch
-                                            && form.fields[field].input_state().entity_id()
-                                                == input_id
-                                        {
-                                            form.fields[field].set_value(value.into(), window, cx);
-                                            view.editors.feedback = None;
-                                            cx.notify();
-                                        }
-                                    });
-                                }),
-                        );
+                        let selected = match field {
+                            OS_LIST if value.is_empty() => {
+                                form.oslist_tokens.is_empty() && current.trim().is_empty()
+                            }
+                            OS_LIST => oslist_contains(&form.oslist_tokens, value),
+                            _ => current.as_str() == value,
+                        };
+                        menu = menu.item(PopupMenuItem::new(label).checked(selected).on_click(
+                            move |_, window, cx| {
+                                _ = view.update(cx, |view, cx| {
+                                    if field == OS_LIST {
+                                        let edit = if value.is_empty() {
+                                            OsListEdit::Clear
+                                        } else {
+                                            OsListEdit::Toggle(value)
+                                        };
+                                        view.edit_oslist(input_id, edit, window, cx);
+                                    } else if let Some(form) = &mut view.editors.launch
+                                        && form.fields[field].input_state().entity_id() == input_id
+                                    {
+                                        form.fields[field].set_value(value.into(), window, cx);
+                                        view.editors.feedback = None;
+                                        cx.notify();
+                                    }
+                                });
+                            },
+                        ));
                     }
                     menu
                 })
                 .anchor(Anchor::TopRight)
                 .into_any_element(),
+        )
+    }
+
+    fn oslist_input(&self, form: &LaunchForm, cx: &Context<Self>) -> Div {
+        let p = self.palette;
+        let s = self.strings;
+        let input = form.fields[OS_LIST].input_state();
+        let input_id = input.entity_id();
+        let pills = form.oslist_tokens.iter().enumerate().map(|(index, token)| {
+            let label = oslist_display_label(token);
+            let remove = Button::new(("remove-os", index))
+                .ghost()
+                .with_size(px(16.))
+                .icon(IconName::Close)
+                .tooltip(s.remove)
+                .accessibility_label(format!("{} · {label}", s.remove))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.edit_oslist(input_id, OsListEdit::Remove(index), window, cx);
+                }));
+            h_flex()
+                .items_center()
+                .max_w_full()
+                .gap(px(4.))
+                .px(px(8.))
+                .py(px(1.))
+                .rounded_full()
+                .bg(p.accent.opacity(0.16))
+                .border_1()
+                .border_color(p.accent.opacity(0.35))
+                .text_size(px(12.))
+                .text_color(p.text)
+                .child(div().min_w_0().truncate().child(label.to_owned()))
+                .child(remove)
+        });
+        h_flex()
+            .flex_1()
+            .min_w_0()
+            .min_h(px(28.))
+            .flex_wrap()
+            .items_center()
+            .gap(px(4.))
+            .px(px(6.))
+            .py(px(3.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(p.border)
+            .bg(p.input)
+            .children(pills)
+            .child(
+                div().flex_1().min_w(px(64.)).child(
+                    Input::new(input)
+                        .aria_label(s.os_list)
+                        .appearance(false)
+                        .small()
+                        .p_0()
+                        .h(px(20.)),
+                ),
+            )
+    }
+
+    fn launch_field(&self, form: &LaunchForm, field: usize, cx: &Context<Self>) -> Div {
+        let label = match field {
+            0 => self.strings.id_required,
+            EXECUTABLE => self.strings.executable_required,
+            _ => self.strings.launch_labels()[field],
+        };
+        let input = if field == OS_LIST {
+            self.oslist_input(form, cx)
+        } else {
+            form.fields[field].input(label, self.palette)
+        };
+        labeled_input(
+            label,
+            self.palette,
+            input,
+            self.launch_field_action(form, field, cx),
         )
     }
 
@@ -219,18 +317,11 @@ impl LibraryBrowser {
                 (0..self.strings.launch_labels().len())
                     .step_by(2)
                     .map(|index| {
-                        h_flex().gap(px(12.)).children((index..index + 2).map(|i| {
-                            let label = match i {
-                                0 => self.strings.id_required,
-                                EXECUTABLE => self.strings.executable_required,
-                                _ => self.strings.launch_labels()[i],
-                            };
-                            form.fields[i].labeled_with_action(
-                                label,
-                                p,
-                                self.launch_field_action(form, i, cx),
-                            )
-                        }))
+                        h_flex()
+                            .items_start()
+                            .gap(px(12.))
+                            .child(self.launch_field(form, index, cx))
+                            .child(self.launch_field(form, index + 1, cx))
                     }),
             )
             .child(

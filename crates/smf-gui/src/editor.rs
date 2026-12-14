@@ -332,6 +332,63 @@ pub fn current_steam_platform() -> &'static str {
     }
 }
 
+pub const OS_LIST: usize = 6;
+pub const OS_OPTIONS: [(&str, &str); 3] = [
+    ("windows", "Windows"),
+    ("linux", "Linux"),
+    ("macos", "macOS"),
+];
+
+pub fn parse_oslist_tokens(raw: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    commit_oslist_input(&mut tokens, raw);
+    tokens
+}
+
+pub fn oslist_contains(tokens: &[String], target: &str) -> bool {
+    tokens
+        .iter()
+        .any(|token| token.eq_ignore_ascii_case(target))
+}
+
+pub fn toggle_oslist_token(tokens: &mut Vec<String>, target: &str) {
+    if let Some(index) = tokens
+        .iter()
+        .position(|token| token.eq_ignore_ascii_case(target))
+    {
+        tokens.remove(index);
+    } else {
+        tokens.push(target.to_owned());
+    }
+}
+
+pub fn commit_oslist_input(tokens: &mut Vec<String>, draft: &str) {
+    for token in draft.split(',').map(str::trim) {
+        if !token.is_empty() && !oslist_contains(tokens, token) {
+            tokens.push(token.to_owned());
+        }
+    }
+}
+
+pub fn remove_oslist_token(tokens: &mut Vec<String>, index: usize) {
+    if index < tokens.len() {
+        tokens.remove(index);
+    }
+}
+
+pub fn serialize_oslist(tokens: &[String], draft: &str) -> String {
+    let mut tokens = tokens.to_vec();
+    commit_oslist_input(&mut tokens, draft);
+    tokens.join(",")
+}
+
+pub fn oslist_display_label(token: &str) -> &str {
+    OS_OPTIONS
+        .into_iter()
+        .find(|(value, _)| value.eq_ignore_ascii_case(token))
+        .map_or(token, |(_, label)| label)
+}
+
 fn matches_platform(oslist: Option<&str>, target_os: &str) -> bool {
     let list = oslist.unwrap_or_default().trim();
     target_os.is_empty()
@@ -461,12 +518,28 @@ pub fn launch_values(entry: &LaunchEntry) -> [&str; 10] {
     ]
 }
 
-pub fn launch_from_values(original: &LaunchEntry, values: [String; 10]) -> LaunchEntry {
+pub fn launch_from_values(
+    original: &LaunchEntry,
+    values: [String; 10],
+    oslist_tokens: &[String],
+    oslist_dirty: bool,
+) -> LaunchEntry {
     fn optional(original: &Option<String>, value: String) -> Option<String> {
         // Do not collapse an existing explicit empty string to an absent key.
         (!value.is_empty() || original.as_deref() == Some("")).then_some(value)
     }
-    let [id, executable, args, dir, desc, kind, os, arch, beta, dlc] = values;
+    let [
+        id,
+        executable,
+        args,
+        dir,
+        desc,
+        kind,
+        os_draft,
+        arch,
+        beta,
+        dlc,
+    ] = values;
     LaunchEntry {
         id,
         executable,
@@ -474,7 +547,12 @@ pub fn launch_from_values(original: &LaunchEntry, values: [String; 10]) -> Launc
         workingdir: optional(&original.workingdir, dir),
         description: optional(&original.description, desc),
         launch_type: optional(&original.launch_type, kind),
-        oslist: optional(&original.oslist, os),
+        // Parsing into capsules loses original separators, whitespace and duplicates.
+        oslist: if !oslist_dirty && os_draft.trim().is_empty() {
+            original.oslist.clone()
+        } else {
+            optional(&original.oslist, serialize_oslist(oslist_tokens, &os_draft))
+        },
         osarch: optional(&original.osarch, arch),
         betakey: optional(&original.betakey, beta),
         ownsdlc: optional(&original.ownsdlc, dlc),

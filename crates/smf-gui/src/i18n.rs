@@ -1,3 +1,4 @@
+use crate::editor::{OS_LIST, OS_OPTIONS};
 use smf_core::{CoreError, SteamInstallKind, ThemeAppearance, ThemePreset, UiLanguage};
 
 // Each entry produces a typed field for both languages. Missing translations
@@ -159,7 +160,12 @@ impl Strings {
         &self,
         field: usize,
     ) -> impl ExactSizeIterator<Item = (&'static str, &'static str)> + use<> {
-        // The first column is the literal Steam value written to the editable input.
+        const fn platform(index: usize) -> (&'static str, &'static str, &'static str) {
+            let (value, label) = OS_OPTIONS[index];
+            (value, label, label)
+        }
+
+        // The first column is the literal Steam value.
         let choices: &'static [(&str, &str, &str)] = match field {
             5 => &[
                 ("default", "Default", "默认"),
@@ -177,20 +183,16 @@ impl Strings {
                 ("none", "None", "无"),
                 ("", "Clear (empty)", "清空"),
             ],
-            6 => &[
-                ("windows", "Windows", "Windows"),
-                ("linux", "Linux", "Linux"),
-                ("macos", "macOS", "macOS"),
-                ("windows,linux", "Windows, Linux", "Windows、Linux"),
-                ("windows,macos", "Windows, macOS", "Windows、macOS"),
-                ("linux,macos", "Linux, macOS", "Linux、macOS"),
-                (
-                    "windows,macos,linux",
-                    "Windows, macOS, Linux",
-                    "Windows、macOS、Linux",
-                ),
-                ("", "Clear (all platforms)", "清空（全部平台）"),
-            ],
+            OS_LIST => {
+                const {
+                    &[
+                        platform(0),
+                        platform(1),
+                        platform(2),
+                        ("", "Clear (all platforms)", "清空（全部平台）"),
+                    ]
+                }
+            }
             7 => &[
                 ("64", "64-bit", "64 位"),
                 ("32", "32-bit", "32 位"),
@@ -443,6 +445,7 @@ strings! {
     description: "Description", "描述";
     kind: "Type", "类型";
     os_list: "OS List", "操作系统";
+    all_platforms: "All platforms", "全部平台";
     arch: "OS Arch", "系统架构";
     beta_key: "BetaKey", "测试版密钥";
     owns_dlc: "OwnsDLC", "已拥有的 DLC";
@@ -631,7 +634,7 @@ mod tests {
     fn launch_presets_keep_steam_values_and_localize_the_clear_actions() {
         for (field, count, clear_en, clear_zh) in [
             (5, 14, "Clear (empty)", "清空"),
-            (6, 8, "Clear (all platforms)", "清空（全部平台）"),
+            (OS_LIST, 4, "Clear (all platforms)", "清空（全部平台）"),
             (7, 3, "Clear (any)", "清空（不限）"),
         ] {
             let mut values = std::collections::HashSet::new();
@@ -650,10 +653,13 @@ mod tests {
         }
         assert_eq!(EN.launch_presets(5).next(), Some(("default", "Default")));
         assert_eq!(ZH.launch_presets(5).next(), Some(("default", "默认")));
-        assert!(
-            EN.launch_presets(6)
-                .any(|(value, _)| value == "windows,macos,linux")
-        );
+        for s in [&EN, &ZH] {
+            assert!(s.launch_presets(OS_LIST).take(3).eq(OS_OPTIONS));
+            assert!(
+                s.launch_presets(OS_LIST)
+                    .all(|(value, _)| !value.contains(','))
+            );
+        }
         assert_eq!(ZH.launch_presets(7).next(), Some(("64", "64 位")));
     }
 

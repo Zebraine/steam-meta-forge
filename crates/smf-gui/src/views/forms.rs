@@ -16,7 +16,8 @@ use super::LibraryBrowser;
 use crate::i18n::Strings;
 use crate::{
     editor::{
-        MetadataDraft, MetadataField, RawValueType, launch_values, validate_localized_addition,
+        MetadataDraft, MetadataField, OS_LIST, RawValueType, commit_oslist_input, launch_values,
+        parse_oslist_tokens, remove_oslist_token, toggle_oslist_token, validate_localized_addition,
     },
     state::DetailTab,
     theme::ThemePalette,
@@ -108,35 +109,34 @@ impl TextField {
     }
 
     pub fn labeled(&self, label: &'static str, p: ThemePalette) -> Div {
-        self.labeled_with_action(label, p, None)
+        labeled_input(label, p, self.input(label, p), None)
     }
+}
 
-    pub fn labeled_with_action(
-        &self,
-        label: &'static str,
-        p: ThemePalette,
-        action: Option<AnyElement>,
-    ) -> Div {
-        let input = self.input(label, p);
-        v_flex()
-            .flex_1()
-            .min_w_0()
-            .gap(px(4.))
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(p.secondary)
-                    .child(label),
-            )
-            .child(match action {
-                Some(action) => h_flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(input)
-                    .child(action),
-                None => input.w_full().flex_none(),
-            })
-    }
+pub(super) fn labeled_input(
+    label: &'static str,
+    p: ThemePalette,
+    input: Div,
+    action: Option<AnyElement>,
+) -> Div {
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap(px(4.))
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(p.secondary)
+                .child(label),
+        )
+        .child(match action {
+            Some(action) => h_flex()
+                .items_center()
+                .gap(px(4.))
+                .child(input)
+                .child(action),
+            None => input.w_full().flex_none(),
+        })
 }
 
 pub(super) struct MetadataForm {
@@ -274,20 +274,61 @@ pub(super) struct LaunchForm {
     pub index: Option<usize>,
     pub original: LaunchEntry,
     pub fields: [TextField; 10],
+    pub oslist_tokens: Vec<String>,
+    pub oslist_dirty: bool,
+    _oslist_events: Subscription,
+}
+
+pub(super) enum OsListEdit {
+    Commit,
+    Toggle(&'static str),
+    Clear,
+    Remove(usize),
+}
+
+fn oslist_placeholder(s: &Strings, tokens: &[String]) -> &'static str {
+    if tokens.is_empty() {
+        s.all_platforms
+    } else {
+        ""
+    }
 }
 
 impl LaunchForm {
     pub fn new(
         index: Option<usize>,
         original: LaunchEntry,
+        s: &Strings,
         window: &mut Window,
         cx: &mut Context<LibraryBrowser>,
     ) -> Self {
-        let fields = launch_values(&original).map(|text| TextField::new(text, "", window, cx));
+        let values = launch_values(&original);
+        let oslist_tokens = parse_oslist_tokens(values[OS_LIST]);
+        let fields = std::array::from_fn(|i| {
+            if i == OS_LIST {
+                TextField::new("", oslist_placeholder(s, &oslist_tokens), window, cx)
+            } else {
+                TextField::new(values[i], "", window, cx)
+            }
+        });
+        let events = cx.subscribe_in(
+            &fields[OS_LIST].input,
+            window,
+            |view, input, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. })
+                    || matches!(event, InputEvent::Change) && input.read(cx).value().contains(',')
+                {
+                    view.edit_oslist(input.entity_id(), OsListEdit::Commit, window, cx);
+                }
+            },
+        );
         Self {
             index,
             original,
             fields,
+            oslist_tokens,
+            oslist_dirty: false,
+            _oslist_events: events,
         }
     }
 }
@@ -358,10 +399,54 @@ impl Editors {
         if let Some(form) = &self.raw {
             hint(&form.value, s.value);
         }
+        if let Some(form) = &self.launch {
+            hint(
+                &form.fields[OS_LIST],
+                oslist_placeholder(s, &form.oslist_tokens),
+            );
+        }
     }
 }
 
 impl LibraryBrowser {
+    pub(super) fn edit_oslist(
+        &mut self,
+        input_id: EntityId,
+        edit: OsListEdit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = &mut self.editors.launch else {
+            return;
+        };
+        let field = &mut form.fields[OS_LIST];
+        if field.input.entity_id() != input_id {
+            return;
+        }
+        let tokens = &mut form.oslist_tokens;
+        match edit {
+            OsListEdit::Remove(index) => remove_oslist_token(tokens, index),
+            OsListEdit::Clear => tokens.clear(),
+            OsListEdit::Commit | OsListEdit::Toggle(_) => {
+                commit_oslist_input(tokens, &field.value(cx));
+                if let OsListEdit::Toggle(value) = edit {
+                    toggle_oslist_token(tokens, value);
+                }
+            }
+        }
+        // Closing a capsule leaves any partially typed token in place.
+        if !matches!(edit, OsListEdit::Remove(_)) {
+            field.set_value(String::new(), window, cx);
+        }
+        form.oslist_dirty = true;
+        let hint = oslist_placeholder(self.strings, tokens);
+        field
+            .input
+            .update(cx, |input, cx| input.set_placeholder(hint, window, cx));
+        self.editors.feedback = None;
+        cx.notify();
+    }
+
     pub(super) fn prepare_editors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(detail) = &self.state.selected_detail else {
             return;
