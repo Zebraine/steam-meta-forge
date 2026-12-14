@@ -119,8 +119,8 @@ impl ShardHeader {
             data_size,
             index_and_strings_crc32,
         ];
-        for (slot, field) in out[..40].chunks_exact_mut(4).zip(fields) {
-            slot.copy_from_slice(&field.to_le_bytes());
+        for (slot, field) in out[..40].as_chunks_mut::<4>().0.iter_mut().zip(fields) {
+            *slot = field.to_le_bytes();
         }
         let header_crc32 = crc32fast::hash(&out[..40]);
         out[40..HEADER_SIZE].copy_from_slice(&header_crc32.to_le_bytes());
