@@ -6,6 +6,7 @@ mod patch;
 mod persistence;
 mod planning;
 mod profile;
+mod settings;
 mod workspace;
 
 use std::fs;

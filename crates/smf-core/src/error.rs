@@ -41,6 +41,8 @@ pub enum CoreError {
     CannotDeleteProfile(String),
     #[error("unsupported config schema version {version}")]
     UnsupportedConfigSchema { version: u32 },
+    #[error("invalid setting: {0}")]
+    InvalidSetting(String),
     #[error("invalid backup ID: {0:?}")]
     InvalidBackupId(String),
 }

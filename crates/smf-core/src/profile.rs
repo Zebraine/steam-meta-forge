@@ -1,12 +1,13 @@
 use std::{
     fs::{self, File},
     io,
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::{CoreError, PatchSet, atomic_write};
+use crate::{CoreError, PatchSet, ShortcutSettings, ThemeSettings, UiLanguage, atomic_write};
 
 const CONFIG_SCHEMA_VERSION: u32 = 1;
 const DEFAULT_ID: &str = "default";
@@ -18,27 +19,65 @@ pub struct AppConfigState {
     pub active_profile: String,
     pub steam_root_override: Option<PathBuf>,
     pub preferred_languages: Vec<String>,
+    pub ui_language: UiLanguage,
+    // Keep the string-heavy settings out of line for callers that embed the
+    // state by value, while retaining top-level fields in state.json.
+    #[serde(flatten)]
+    pub interface: Box<InterfaceSettings>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct InterfaceSettings {
+    pub theme: ThemeSettings,
+    pub shortcuts: ShortcutSettings,
+}
+
+impl Deref for AppConfigState {
+    type Target = InterfaceSettings;
+
+    fn deref(&self) -> &Self::Target {
+        &self.interface
+    }
+}
+
+impl DerefMut for AppConfigState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.interface
+    }
 }
 
 impl Default for AppConfigState {
     fn default() -> Self {
+        let ui_language = UiLanguage::default();
         Self {
             schema_version: CONFIG_SCHEMA_VERSION,
             active_profile: DEFAULT_ID.to_owned(),
             steam_root_override: None,
-            preferred_languages: vec!["english".to_owned()],
+            preferred_languages: ui_language.default_steam_languages(),
+            ui_language,
+            interface: Box::default(),
         }
     }
 }
 
 impl AppConfigState {
-    fn validate(&self) -> Result<(), CoreError> {
+    pub fn validate(&self) -> Result<(), CoreError> {
         if self.schema_version != CONFIG_SCHEMA_VERSION {
             return Err(CoreError::UnsupportedConfigSchema {
                 version: self.schema_version,
             });
         }
-        validate_profile_id(&self.active_profile)
+        validate_profile_id(&self.active_profile)?;
+        for (index, language) in self.preferred_languages.iter().enumerate() {
+            if language.trim().is_empty() || language.contains('\0') {
+                return Err(CoreError::InvalidSetting(format!(
+                    "preferred_languages[{index}] must be nonempty and contain no NUL"
+                )));
+            }
+        }
+        self.theme.validate()?;
+        self.shortcuts.validate()
     }
 }
 
@@ -130,6 +169,18 @@ impl ProfileStore {
         let _lock = self.lock()?;
         self.existing_path(&state.active_profile)?;
         self.write_state(state)
+    }
+
+    pub fn update_state(
+        &self,
+        mutate: impl FnOnce(&mut AppConfigState) -> Result<(), CoreError>,
+    ) -> Result<AppConfigState, CoreError> {
+        let _lock = self.lock()?;
+        let mut state = self.load_state()?;
+        mutate(&mut state)?;
+        self.existing_path(&state.active_profile)?;
+        self.write_state(&state)?;
+        Ok(state)
     }
 
     fn profile_ids(&self) -> Result<Vec<String>, CoreError> {

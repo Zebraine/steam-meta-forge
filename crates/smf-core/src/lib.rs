@@ -9,6 +9,7 @@ pub mod metadata;
 pub mod patch;
 pub mod process;
 pub mod profile;
+pub mod settings;
 pub mod steam_path;
 pub mod text_vdf;
 pub mod workspace;
@@ -30,7 +31,13 @@ pub use metadata::{
 };
 pub use patch::{AppPatch, PATCH_SCHEMA_VERSION, PatchOp, PatchSet, PatchValue, apply_app_patch};
 pub use process::{detect_running_steam_pids, is_steam_process};
-pub use profile::{AppConfigState, ProfileStore, ProfileSummary, validate_profile_id};
+pub use profile::{
+    AppConfigState, InterfaceSettings, ProfileStore, ProfileSummary, validate_profile_id,
+};
+pub use settings::{
+    CustomThemeColors, ShortcutSettings, ThemePreset, ThemeSettings, UiLanguage, normalize_hex_rgb,
+    normalize_shortcut, parse_hex_rgb,
+};
 pub use smf_vdf::{
     AppInfoStore, AppInfoVersion, MonolithicAppInfo, MonolithicStore, V42Store, VdfMap, VdfValue,
 };
