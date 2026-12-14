@@ -4,6 +4,7 @@ use gpui_kit::{
     component::{
         Sizable,
         button::Button,
+        h_flex,
         input::{Input, InputEvent, InputState},
         v_flex,
     },
@@ -76,6 +77,17 @@ impl TextField {
         }
     }
 
+    pub fn input_state(&self) -> &Entity<InputState> {
+        &self.input
+    }
+
+    pub fn set_value(&mut self, value: String, window: &mut Window, cx: &mut App) {
+        self.input
+            .update(cx, |input, cx| input.set_value(value.clone(), window, cx));
+        self.original = value;
+        self.displayed = self.input.read(cx).value();
+    }
+
     fn metadata(
         field: MetadataField<'_>,
         s: &Strings,
@@ -96,6 +108,16 @@ impl TextField {
     }
 
     pub fn labeled(&self, label: &'static str, p: ThemePalette) -> Div {
+        self.labeled_with_action(label, p, None)
+    }
+
+    pub fn labeled_with_action(
+        &self,
+        label: &'static str,
+        p: ThemePalette,
+        action: Option<AnyElement>,
+    ) -> Div {
+        let input = self.input(label, p);
         v_flex()
             .flex_1()
             .min_w_0()
@@ -106,7 +128,14 @@ impl TextField {
                     .text_color(p.secondary)
                     .child(label),
             )
-            .child(self.input(label, p).w_full().flex_none())
+            .child(match action {
+                Some(action) => h_flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(input)
+                    .child(action),
+                None => input.w_full().flex_none(),
+            })
     }
 }
 

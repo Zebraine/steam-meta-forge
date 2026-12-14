@@ -1,6 +1,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashSet},
+    path::{Component, Path, PathBuf},
 };
 
 use crate::i18n::Strings;
@@ -324,6 +325,91 @@ pub fn next_launch_id(entries: &[LaunchEntry]) -> String {
         .unwrap()
 }
 
+pub fn current_steam_platform() -> &'static str {
+    match std::env::consts::OS {
+        os @ ("linux" | "macos" | "windows") => os,
+        _ => "",
+    }
+}
+
+fn matches_platform(oslist: Option<&str>, target_os: &str) -> bool {
+    let list = oslist.unwrap_or_default().trim();
+    target_os.is_empty()
+        || list.is_empty()
+        || list.split(',').any(|token| {
+            let os = token.trim();
+            os.eq_ignore_ascii_case(target_os)
+                || (os.eq_ignore_ascii_case("osx") && target_os.eq_ignore_ascii_case("macos"))
+        })
+}
+
+// All three indices refer to the full list, even when some cards are hidden.
+pub struct LaunchRow {
+    pub index: usize,
+    pub up: Option<usize>,
+    pub down: Option<usize>,
+}
+
+pub fn launch_rows(
+    entries: &[LaunchEntry],
+    target_os: &str,
+    editing: Option<usize>,
+) -> Vec<LaunchRow> {
+    let mut rows: Vec<LaunchRow> = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if editing != Some(index) && !matches_platform(entry.oslist.as_deref(), target_os) {
+            continue;
+        }
+        let up = rows.last_mut().map(|previous| {
+            previous.down = Some(index);
+            previous.index
+        });
+        rows.push(LaunchRow {
+            index,
+            up,
+            down: None,
+        });
+    }
+    rows
+}
+
+pub fn launch_game_dir(detail: &AppDetail) -> Option<PathBuf> {
+    let library = detail.install_folder.as_ref()?;
+    let name = detail.effective_metadata.installdir.as_deref()?;
+    // Steam metadata can come from another OS. Accept only a single directory name.
+    if !detail.installed
+        || name.trim().is_empty()
+        || matches!(name, "." | "..")
+        || name.contains(['/', '\\', ':', '\0'])
+    {
+        return None;
+    }
+    Some(library.join("steamapps").join("common").join(name))
+}
+
+pub fn format_launch_picked_path(
+    picked: &Path,
+    game_dir: Option<&Path>,
+    is_working_dir: bool,
+) -> String {
+    let relative = |path: &Path, root: &Path| {
+        let suffix = path.strip_prefix(root).ok()?;
+        if suffix.as_os_str().is_empty() {
+            return is_working_dir.then(|| ".".to_owned());
+        }
+        if suffix.components().any(|c| c == Component::ParentDir) {
+            return None;
+        }
+        Some(suffix.display().to_string())
+    };
+    game_dir
+        .and_then(|root| {
+            relative(picked, root)
+                .or_else(|| relative(&picked.canonicalize().ok()?, &root.canonicalize().ok()?))
+        })
+        .unwrap_or_else(|| picked.display().to_string())
+}
+
 pub fn upsert_launch_entry(
     s: &Strings,
     entries: &mut Vec<LaunchEntry>,
@@ -402,17 +488,16 @@ pub fn remove_launch_entry(entries: &mut Vec<LaunchEntry>, index: usize) {
     }
 }
 
-pub fn move_launch_entry(entries: &mut [LaunchEntry], index: usize, delta: isize) -> Option<usize> {
-    let to = index.checked_add_signed(delta)?;
-    if index >= entries.len() || to >= entries.len() {
-        return None;
-    }
-    if index < to {
-        entries[index..=to].rotate_left(1);
-    } else {
-        entries[to..=index].rotate_right(1);
-    }
-    Some(to)
+pub fn move_launch_entry(
+    entries: &mut [LaunchEntry],
+    index: usize,
+    target: Option<usize>,
+) -> Option<()> {
+    let to = target?;
+    entries.get(index)?;
+    entries.get(to)?;
+    entries.swap(index, to);
+    Some(())
 }
 
 pub fn save_launch_entries(patches: &mut PatchSet, detail: &AppDetail, entries: Vec<LaunchEntry>) {

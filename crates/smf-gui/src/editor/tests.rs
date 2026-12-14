@@ -341,6 +341,137 @@ fn entry(id: &str) -> LaunchEntry {
 }
 
 #[test]
+fn platform_filter_accepts_unrestricted_entries_and_exact_steam_tokens() {
+    for target in ["linux", "macos", "windows"] {
+        for list in [None, Some(""), Some("  \t")] {
+            assert!(matches_platform(list, target));
+        }
+        assert!(matches_platform(Some(target), target));
+        assert!(matches_platform(Some(" Windows, OSX , liNUx "), target));
+    }
+    assert!(matches_platform(Some("osx"), "macos"));
+    assert!(matches_platform(Some("MACOS"), "macos"));
+    assert!(matches_platform(Some("windows"), ""));
+    assert!(!matches_platform(Some("windows,macos"), "linux"));
+    assert!(!matches_platform(Some("linux64,win"), "linux"));
+    assert!(!matches_platform(Some("osx"), "windows"));
+}
+
+#[test]
+fn launch_rows_keep_original_indices_and_swap_only_adjacent_visible_entries() {
+    let mut entries = ["windows", "linux", "macos", "windows", "linux", "macos"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, os)| LaunchEntry {
+            oslist: Some(os.into()),
+            ..entry(&i.to_string())
+        })
+        .collect::<Vec<_>>();
+    let indices = |os, editing| {
+        launch_rows(&entries, os, editing)
+            .into_iter()
+            .map(|row| row.index)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(indices("", None), [0, 1, 2, 3, 4, 5]);
+    assert_eq!(indices("linux", None), [1, 4]);
+    assert_eq!(indices("linux", Some(2)), [1, 2, 4]);
+    assert!(indices("unknown", None).is_empty());
+
+    let original = entries.clone();
+    let rows = launch_rows(&entries, "linux", None);
+    let first = &rows[0];
+    let last = &rows[1];
+    assert_eq!(first.up, None);
+    assert_eq!(last.down, None);
+    assert_eq!(first.down, Some(4));
+    assert_eq!(last.up, Some(1));
+    move_launch_entry(&mut entries, first.index, first.down).unwrap();
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect::<Vec<_>>(),
+        ["0", "4", "2", "3", "1", "5"]
+    );
+    move_launch_entry(&mut entries, last.index, last.up).unwrap();
+    assert_eq!(entries, original);
+}
+
+#[test]
+fn launch_game_directory_requires_an_installation_and_a_relative_name() {
+    let mut app = detail(&PatchSet::default());
+    app.effective_metadata.installdir = Some("Some Game".into());
+    assert_eq!(launch_game_dir(&app), None);
+    app.installed = true;
+    app.install_folder = Some("Library".into());
+    assert_eq!(
+        launch_game_dir(&app),
+        Some(
+            Path::new("Library")
+                .join("steamapps")
+                .join("common")
+                .join("Some Game")
+        )
+    );
+    for name in [
+        "", " ", ".", "..", "../Game", "/root", r"C:\Game", r"..\Game", "bad\0dir",
+    ] {
+        app.effective_metadata.installdir = Some(name.into());
+        assert_eq!(launch_game_dir(&app), None, "{name:?}");
+    }
+    app.effective_metadata.installdir = None;
+    assert_eq!(launch_game_dir(&app), None);
+}
+
+#[test]
+fn launch_paths_are_relative_only_inside_the_game_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let game = temp.path().join("Game");
+    let bin = game.join("bin");
+    let exe = bin.join("Launch Game");
+    let outside = temp.path().join("Game Tools");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(&exe, []).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    assert_eq!(
+        format_launch_picked_path(&exe, Some(&game), false),
+        Path::new("bin").join("Launch Game").display().to_string()
+    );
+    assert_eq!(format_launch_picked_path(&bin, Some(&game), true), "bin");
+    assert_eq!(format_launch_picked_path(&game, Some(&game), true), ".");
+    assert_eq!(
+        format_launch_picked_path(&outside, Some(&game), true),
+        outside.display().to_string()
+    );
+    assert_eq!(
+        format_launch_picked_path(&exe, None, false),
+        exe.display().to_string()
+    );
+    let escaped = game.join("..").join("Game Tools");
+    assert_eq!(
+        format_launch_picked_path(&escaped, Some(&game), true),
+        escaped.display().to_string()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn launch_paths_resolve_symlinked_steam_libraries() {
+    let temp = tempfile::tempdir().unwrap();
+    let game = temp.path().join("Game");
+    let alias = temp.path().join("Link");
+    std::fs::create_dir(&game).unwrap();
+    std::fs::write(game.join("game"), []).unwrap();
+    std::os::unix::fs::symlink(&game, &alias).unwrap();
+    assert_eq!(format_launch_picked_path(&game, Some(&alias), true), ".");
+    assert_eq!(
+        format_launch_picked_path(&alias.join("game"), Some(&game), false),
+        "game"
+    );
+}
+
+#[test]
 fn launch_edits_preserve_unknown_fields_and_validate_before_replacing() {
     let mut first = entry("0");
     first
@@ -373,11 +504,13 @@ fn launch_edits_preserve_unknown_fields_and_validate_before_replacing() {
     upsert_launch_entry(&EN, &mut entries, Some(0), entry("renamed")).unwrap();
     assert_eq!(entries[0].extra_fields, first.extra_fields);
     upsert_launch_entry(&EN, &mut entries, None, entry("1")).unwrap();
-    assert_eq!(move_launch_entry(&mut entries, 0, -1), None);
-    assert_eq!(move_launch_entry(&mut entries, 2, 1), None);
-    assert_eq!(move_launch_entry(&mut entries, 2, -1), Some(1));
+    let rows = launch_rows(&entries, "", None);
+    assert_eq!(move_launch_entry(&mut entries, 0, rows[0].up), None);
+    assert_eq!(move_launch_entry(&mut entries, 2, rows[2].down), None);
+    move_launch_entry(&mut entries, 2, rows[2].up).unwrap();
     assert_eq!(entries[1].id, "1");
-    assert_eq!(move_launch_entry(&mut entries, 0, 2), Some(2));
+    move_launch_entry(&mut entries, 0, rows[0].down).unwrap();
+    move_launch_entry(&mut entries, 1, rows[1].down).unwrap();
     remove_launch_entry(&mut entries, 2);
     assert_eq!(entries, [entry("1"), entry("2")]);
 }

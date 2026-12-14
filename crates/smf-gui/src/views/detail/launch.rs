@@ -2,7 +2,9 @@ use gpui_kit::{
     component::{
         Disableable, IconName, Sizable,
         button::{Button, ButtonVariants},
-        h_flex, v_flex,
+        h_flex,
+        menu::{DropdownMenu, PopupMenuItem},
+        v_flex,
     },
     prelude::FluentBuilder,
     *,
@@ -11,15 +13,19 @@ use smf_core::{AppDetail, LaunchEntry, PatchOp};
 
 use crate::{
     editor::{
-        editable_metadata, launch_from_values, launch_values, move_launch_entry, next_launch_id,
+        current_steam_platform, editable_metadata, format_launch_picked_path, launch_from_values,
+        launch_game_dir, launch_rows, launch_values, move_launch_entry, next_launch_id,
         remove_launch_entry, revert_launch_entries, save_launch_entries, upsert_launch_entry,
     },
     views::{
         LibraryBrowser,
         forms::{LaunchForm, button},
-        icon,
+        icon, prompt_path,
     },
 };
+
+const EXECUTABLE: usize = 1;
+const WORKING_DIR: usize = 3;
 
 impl LibraryBrowser {
     fn edit_launch(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
@@ -74,6 +80,136 @@ impl LibraryBrowser {
         self.update_launch(cx, |entries| upsert_launch_entry(s, entries, index, entry));
     }
 
+    fn browse_launch_path(
+        &mut self,
+        field: usize,
+        prompt: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.picking_launch_path || self.state.loading.is_some() || self.modal.is_some() {
+            return;
+        }
+        let (Some(detail), Some(form)) = (&self.state.selected_detail, &self.editors.launch) else {
+            return;
+        };
+        let appid = detail.appid;
+        let index = form.index;
+        let input_id = form.fields[field].input_state().entity_id();
+        let directory = field == WORKING_DIR;
+        let game_dir = launch_game_dir(detail);
+        self.picking_launch_path = true;
+        self.editors.feedback = None;
+        cx.notify();
+        let picker = prompt_path(prompt, directory, self.strings, cx);
+        cx.spawn_in(window, async move |view, cx| {
+            let result = match picker.await {
+                Ok(Some(path)) => {
+                    // Resolving symlinks may touch a slow Steam library drive.
+                    let value = cx
+                        .background_spawn(async move {
+                            format_launch_picked_path(&path, game_dir.as_deref(), directory)
+                        })
+                        .await;
+                    Ok(Some(value))
+                }
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+            };
+            _ = view.update_in(cx, |view, window, cx| {
+                view.picking_launch_path = false;
+                cx.notify();
+                let Some(form) = &mut view.editors.launch else {
+                    return;
+                };
+                // The same app and entry can have a newly opened draft.
+                if view.state.selected_appid != Some(appid)
+                    || form.index != index
+                    || form.fields[field].input_state().entity_id() != input_id
+                {
+                    return;
+                }
+                match result {
+                    Ok(Some(value)) => form.fields[field].set_value(value, window, cx),
+                    Ok(None) => {}
+                    Err(error) => view.editors.feedback = Some(Err(error)),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn launch_field_action(
+        &self,
+        form: &LaunchForm,
+        field: usize,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let s = self.strings;
+        let input = form.fields[field].input_state();
+        let input_id = input.entity_id();
+        let trigger = || Button::new(("launch-field", input_id)).small().ghost();
+        if matches!(field, EXECUTABLE | WORKING_DIR) {
+            let prompt = if field == WORKING_DIR {
+                s.browse_work_dir
+            } else {
+                s.browse_executable
+            };
+            return Some(
+                trigger()
+                    .icon(IconName::FolderOpen)
+                    .tooltip(prompt)
+                    .accessibility_label(prompt)
+                    .disabled(self.picking_launch_path)
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.browse_launch_path(field, prompt, window, cx);
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if s.launch_presets(field).len() == 0 {
+            return None;
+        }
+        let view = cx.weak_entity();
+        let input = input.clone();
+        Some(
+            trigger()
+                .icon(IconName::ChevronDown)
+                .tooltip(s.choose_preset)
+                .accessibility_label(format!(
+                    "{} · {}",
+                    s.launch_labels()[field],
+                    s.choose_preset
+                ))
+                .dropdown_menu(move |mut menu, _, cx| {
+                    let current = input.read(cx).value();
+                    menu = menu.scrollable(true).max_h(px(340.));
+                    for (value, label) in s.launch_presets(field) {
+                        let view = view.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(label)
+                                .checked(current.as_str() == value)
+                                .on_click(move |_, window, cx| {
+                                    _ = view.update(cx, |view, cx| {
+                                        if let Some(form) = &mut view.editors.launch
+                                            && form.fields[field].input_state().entity_id()
+                                                == input_id
+                                        {
+                                            form.fields[field].set_value(value.into(), window, cx);
+                                            view.editors.feedback = None;
+                                            cx.notify();
+                                        }
+                                    });
+                                }),
+                        );
+                    }
+                    menu
+                })
+                .anchor(Anchor::TopRight)
+                .into_any_element(),
+        )
+    }
+
     fn launch_form(&self, form: &LaunchForm, cx: &Context<Self>) -> Div {
         let p = self.palette;
         v_flex()
@@ -86,10 +222,14 @@ impl LibraryBrowser {
                         h_flex().gap(px(12.)).children((index..index + 2).map(|i| {
                             let label = match i {
                                 0 => self.strings.id_required,
-                                1 => self.strings.executable_required,
+                                EXECUTABLE => self.strings.executable_required,
                                 _ => self.strings.launch_labels()[i],
                             };
-                            form.fields[i].labeled(label, p)
+                            form.fields[i].labeled_with_action(
+                                label,
+                                p,
+                                self.launch_field_action(form, i, cx),
+                            )
                         }))
                     }),
             )
@@ -131,7 +271,21 @@ impl LibraryBrowser {
                 .any(|op| matches!(op, PatchOp::ReplaceLaunchEntries { .. }))
         });
         let form = self.editors.launch.as_ref();
+        let filtered = self.state.launch_current_platform_only;
+        let platform = if filtered {
+            current_steam_platform()
+        } else {
+            ""
+        };
+        let rows = launch_rows(entries, platform, form.and_then(|f| f.index));
+        let label = self.strings.current_platform_only;
+        let filter_label = if filtered && !entries.is_empty() {
+            format!("{label} ({}/{})", rows.len(), entries.len())
+        } else {
+            label.to_owned()
+        };
         let toolbar = h_flex()
+            .flex_wrap()
             .gap(px(8.))
             .child(
                 button("add-launch", self.strings.add_launch)
@@ -149,6 +303,16 @@ impl LibraryBrowser {
                             revert_launch_entries(patches, detail.appid);
                             Ok(())
                         });
+                    })),
+            )
+            .child(
+                button("launch-platform-filter", filter_label)
+                    .when(filtered, |button| button.primary())
+                    .disabled(form.is_some())
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.state.launch_current_platform_only =
+                            !view.state.launch_current_platform_only;
+                        cx.notify();
                     })),
             );
         let card = || {
@@ -179,30 +343,34 @@ impl LibraryBrowser {
                         .child(self.launch_form(f, cx)),
                 )
             })
-            .when(entries.is_empty() && form.is_none(), |s| {
-                s.child(div().text_color(p.secondary).child(self.strings.no_launch))
-            })
-            .children(entries.iter().enumerate().map(|(index, entry)| {
-                let editing = form.filter(|f| f.index == Some(index));
-                let arrow = |id: &'static str, name, delta, boundary| {
-                    Button::new((id, index))
-                        .small()
-                        .ghost()
-                        .icon(name)
-                        .tooltip(if delta < 0 {
-                            self.strings.move_up
-                        } else {
-                            self.strings.move_down
-                        })
-                        .disabled(boundary || form.is_some())
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            let message = view.strings.cannot_move;
-                            view.update_launch(cx, |entries| {
-                                move_launch_entry(entries, index, delta).ok_or(message)?;
-                                Ok(())
-                            });
-                        }))
+            .when(rows.is_empty() && form.is_none(), |s| {
+                let message = if entries.is_empty() {
+                    self.strings.no_launch
+                } else {
+                    self.strings.no_platform_launch
                 };
+                s.child(div().text_color(p.secondary).child(message))
+            })
+            .children(rows.into_iter().map(|row| {
+                let index = row.index;
+                let entry = &entries[index];
+                let editing = form.filter(|f| f.index == Some(index));
+                let arrow =
+                    |id: &'static str, name, tooltip: &'static str, target: Option<usize>| {
+                        Button::new((id, index))
+                            .small()
+                            .ghost()
+                            .icon(name)
+                            .tooltip(tooltip)
+                            .disabled(target.is_none() || form.is_some())
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                let message = view.strings.cannot_move;
+                                view.update_launch(cx, |entries| {
+                                    move_launch_entry(entries, index, target).ok_or(message)?;
+                                    Ok(())
+                                });
+                            }))
+                    };
                 let head = header()
                     .child(
                         div()
@@ -212,12 +380,12 @@ impl LibraryBrowser {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(format!("{}  ·  {}", self.strings.launch_id, entry.id)),
                     )
-                    .child(arrow("up", IconName::ArrowUp, -1, index == 0))
+                    .child(arrow("up", IconName::ArrowUp, self.strings.move_up, row.up))
                     .child(arrow(
                         "down",
                         IconName::ArrowDown,
-                        1,
-                        index + 1 == entries.len(),
+                        self.strings.move_down,
+                        row.down,
                     ))
                     .child(
                         button(

@@ -37,17 +37,31 @@ fn prompt_file(
     s: &'static Strings,
     cx: &App,
 ) -> impl Future<Output = Result<Option<PathBuf>, String>> + use<> {
+    prompt_path(prompt, false, s, cx)
+}
+
+fn prompt_path(
+    prompt: &'static str,
+    directory: bool,
+    s: &'static Strings,
+    cx: &App,
+) -> impl Future<Output = Result<Option<PathBuf>, String>> + use<> {
+    let message = if directory {
+        s.browse_directory_error
+    } else {
+        s.browse_error
+    };
     let selection = cx.prompt_for_paths(PathPromptOptions {
-        files: true,
-        directories: false,
+        files: !directory,
+        directories: directory,
         multiple: false,
         prompt: Some(prompt.into()),
     });
     async move {
         match selection.await {
             Ok(Ok(paths)) => Ok(paths.and_then(|paths| paths.into_iter().next())),
-            Ok(Err(error)) => Err(format!("{} {error}", s.browse_error)),
-            Err(_) => Err(s.browse_error.into()),
+            Ok(Err(error)) => Err(format!("{message} {error}")),
+            Err(_) => Err(message.into()),
         }
     }
 }
@@ -64,6 +78,7 @@ pub struct LibraryBrowser {
     _process_watch: Task<()>,
     detail_task: Option<Task<()>>,
     picking_artwork: bool,
+    picking_launch_path: bool,
     list_scroll: UniformListScrollHandle,
     detail_scroll: ScrollHandle,
     raw_scroll: UniformListScrollHandle,
@@ -127,6 +142,7 @@ impl LibraryBrowser {
             _process_watch: watch,
             detail_task: None,
             picking_artwork: false,
+            picking_launch_path: false,
             list_scroll: UniformListScrollHandle::new(),
             detail_scroll: ScrollHandle::new(),
             raw_scroll: UniformListScrollHandle::new(),

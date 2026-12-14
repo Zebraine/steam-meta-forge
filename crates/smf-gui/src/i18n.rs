@@ -148,11 +148,60 @@ impl Strings {
             self.work_dir,
             self.description,
             self.kind,
-            self.os,
+            self.os_list,
             self.arch,
             self.beta_key,
             self.owns_dlc,
         ]
+    }
+
+    pub fn launch_presets(
+        &self,
+        field: usize,
+    ) -> impl ExactSizeIterator<Item = (&'static str, &'static str)> + use<> {
+        // The first column is the literal Steam value written to the editable input.
+        let choices: &'static [(&str, &str, &str)] = match field {
+            5 => &[
+                ("default", "Default", "默认"),
+                ("option1", "Option 1", "选项 1"),
+                ("option2", "Option 2", "选项 2"),
+                ("option3", "Option 3", "选项 3"),
+                ("config", "Configuration", "配置"),
+                ("editor", "Editor", "编辑器"),
+                ("manual", "Manual", "手册"),
+                ("server", "Server", "服务器"),
+                ("vr", "VR", "VR"),
+                ("openxr", "OpenXR", "OpenXR"),
+                ("openvr", "OpenVR", "OpenVR"),
+                ("othervr", "Other VR", "其他 VR"),
+                ("none", "None", "无"),
+                ("", "Clear (empty)", "清空"),
+            ],
+            6 => &[
+                ("windows", "Windows", "Windows"),
+                ("linux", "Linux", "Linux"),
+                ("macos", "macOS", "macOS"),
+                ("windows,linux", "Windows, Linux", "Windows、Linux"),
+                ("windows,macos", "Windows, macOS", "Windows、macOS"),
+                ("linux,macos", "Linux, macOS", "Linux、macOS"),
+                (
+                    "windows,macos,linux",
+                    "Windows, macOS, Linux",
+                    "Windows、macOS、Linux",
+                ),
+                ("", "Clear (all platforms)", "清空（全部平台）"),
+            ],
+            7 => &[
+                ("64", "64-bit", "64 位"),
+                ("32", "32-bit", "32 位"),
+                ("", "Clear (any)", "清空（不限）"),
+            ],
+            _ => &[],
+        };
+        let zh = self.zh();
+        choices
+            .iter()
+            .map(move |&(value, en, cn)| (value, if zh { cn } else { en }))
     }
 
     pub fn app_count(&self, n: usize) -> String {
@@ -393,7 +442,8 @@ strings! {
     work_dir: "Working Directory", "工作目录";
     description: "Description", "描述";
     kind: "Type", "类型";
-    arch: "Arch", "架构";
+    os_list: "OS List", "操作系统";
+    arch: "OS Arch", "系统架构";
     beta_key: "BetaKey", "测试版密钥";
     owns_dlc: "OwnsDLC", "已拥有的 DLC";
     save_entry: "Save Entry", "保存启动项";
@@ -404,6 +454,12 @@ strings! {
     revert_launch: "Revert Launch Menu", "还原启动菜单";
     new_launch: "New launch entry", "新建启动项";
     no_launch: "This app has no launch entries.", "此应用没有启动项。";
+    current_platform_only: "Current platform only", "仅显示当前平台";
+    no_platform_launch: "No launch entries match the current platform.", "没有匹配当前平台的启动项。";
+    choose_preset: "Choose preset", "选择默认选项";
+    browse_executable: "Browse executable", "选择可执行文件";
+    browse_work_dir: "Browse working directory", "选择工作目录";
+    browse_directory_error: "Could not open the directory picker.", "无法打开目录选择器。";
     move_up: "Move up", "上移";
     move_down: "Move down", "下移";
     cannot_move: "Cannot move this entry.", "无法移动此启动项。";
@@ -570,6 +626,36 @@ strings! {
 mod tests {
     use super::*;
     use crate::workflow::ProfileAction;
+
+    #[test]
+    fn launch_presets_keep_steam_values_and_localize_the_clear_actions() {
+        for (field, count, clear_en, clear_zh) in [
+            (5, 14, "Clear (empty)", "清空"),
+            (6, 8, "Clear (all platforms)", "清空（全部平台）"),
+            (7, 3, "Clear (any)", "清空（不限）"),
+        ] {
+            let mut values = std::collections::HashSet::new();
+            for ((value, en), (zh_value, zh)) in
+                EN.launch_presets(field).zip(ZH.launch_presets(field))
+            {
+                assert_eq!(value, zh_value);
+                assert!(values.insert(value));
+                assert!(!en.trim().is_empty() && !zh.trim().is_empty());
+                if value.is_empty() {
+                    assert_eq!((en, zh), (clear_en, clear_zh));
+                }
+            }
+            assert_eq!(values.len(), count);
+            assert!(values.contains(""));
+        }
+        assert_eq!(EN.launch_presets(5).next(), Some(("default", "Default")));
+        assert_eq!(ZH.launch_presets(5).next(), Some(("default", "默认")));
+        assert!(
+            EN.launch_presets(6)
+                .any(|(value, _)| value == "windows,macos,linux")
+        );
+        assert_eq!(ZH.launch_presets(7).next(), Some(("64", "64 位")));
+    }
 
     #[test]
     fn preset_cards_show_localized_variants_for_each_appearance() {

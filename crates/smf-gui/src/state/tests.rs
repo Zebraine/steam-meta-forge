@@ -170,6 +170,18 @@ fn loading_selects_installed_and_resolves_local_assets() {
 }
 
 #[test]
+fn launch_platform_filter_defaults_off_and_survives_app_switches() {
+    let (_temp, options) = fixture();
+    let mut state = loaded(options);
+    assert!(!state.launch_current_platform_only);
+    state.launch_current_platform_only = true;
+    state.select_app(286);
+    assert_eq!(state.selected_appid, Some(286));
+    assert!(state.launch_current_platform_only);
+    assert_eq!(ids(&state), [286, 87, 142]);
+}
+
+#[test]
 fn show_hidden_updates_counts_types_and_selection_and_clears_obsolete_filters() {
     let (_temp, options) = fixture();
     let root = options.appinfo.as_ref().unwrap();
