@@ -37,7 +37,7 @@ pub(super) struct TextField {
 impl TextField {
     pub fn new(
         value: impl Into<String>,
-        placeholder: &'static str,
+        placeholder: impl Into<SharedString>,
         window: &mut Window,
         cx: &mut Context<LibraryBrowser>,
     ) -> Self {
@@ -295,6 +295,8 @@ pub(super) struct Editors {
     pub launch: Option<LaunchForm>,
     pub raw: Option<RawForm>,
     pub feedback: Option<Result<bool, String>>,
+    pub artwork_feedback: Option<Result<(), String>>,
+    pub artwork_timer: Option<Task<()>>,
 }
 
 impl Editors {

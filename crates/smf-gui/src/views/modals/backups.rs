@@ -7,7 +7,10 @@ use smf_core::{BackupManifest, RestoreReport};
 
 use super::{LibraryBrowser, Modal, Panel};
 use crate::{
-    format::{app_ids, backup_summary, restored_files, version_label},
+    format::{
+        app_ids, artwork_only, backup_badge, backup_compatible, backup_summary, restored_files,
+        version_label,
+    },
     views::forms::button,
     workflow::can_write,
 };
@@ -136,17 +139,15 @@ impl LibraryBrowser {
         if panel.entries.is_empty() {
             return body.when(modal.error.is_none(), |s| s.child(self.strings.no_backups));
         }
-        let destination = self
-            .state
-            .installation()
-            .map(|item| item.appinfo_path.display().to_string())
-            .unwrap_or_default();
+        let Some(installation) = self.state.installation() else {
+            return body;
+        };
         let list = v_flex()
             .gap(px(10.))
             .children(panel.entries.iter().enumerate().map(|(index, entry)| {
                 let confirming = panel.confirming.as_ref() == Some(&entry.id);
                 let version = entry.appinfo_version();
-                let compatible = self.state.appinfo_version() == Some(version);
+                let compatible = backup_compatible(entry, self.state.appinfo_version());
                 let id = entry.id.clone();
                 v_flex()
                     .flex_shrink_0()
@@ -157,6 +158,16 @@ impl LibraryBrowser {
                     .child(
                         h_flex()
                             .gap(px(12.))
+                            .child(
+                                div()
+                                    .rounded(px(3.))
+                                    .bg(p.blue.opacity(0.12))
+                                    .text_color(p.blue)
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .text_size(px(12.))
+                                    .child(backup_badge(entry, self.strings)),
+                            )
                             .child(
                                 div()
                                     .flex_1()
@@ -198,10 +209,32 @@ impl LibraryBrowser {
                             .child(format!(
                                 "{}  ·  {}",
                                 self.strings.source,
-                                entry.source_appinfo_dir.display()
+                                entry
+                                    .artwork
+                                    .as_ref()
+                                    .filter(|_| artwork_only(entry))
+                                    .map_or(&entry.source_appinfo_dir, |art| &art.grid_dir)
+                                    .display()
                             )),
                     )
-                    .when(confirming, |s| {
+                    .when(confirming && compatible, |s| {
+                        let mut paths = Vec::new();
+                        if !artwork_only(entry) {
+                            paths.push(installation.appinfo_path.display().to_string());
+                        }
+                        if let Some(art) = &entry.artwork {
+                            paths.push(
+                                installation
+                                    .root
+                                    .join("userdata")
+                                    .join(&art.account_id)
+                                    .join("config")
+                                    .join("grid")
+                                    .display()
+                                    .to_string(),
+                            );
+                        }
+                        let destination = paths.join(" + ");
                         s.child(
                             div()
                                 .text_color(p.warning)

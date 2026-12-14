@@ -2,8 +2,9 @@ use std::collections::BTreeSet;
 
 use crate::{editor::RawValueType, i18n::Strings};
 use smf_core::{
-    AppDetail, AppInfoVersion, AppMetadataView, ApplyPlan, ApplyReport, BackupManifest,
-    CatalogSort, RestoreReport, VdfMap, VdfValue,
+    AppDetail, AppInfoVersion, AppMetadataView, ApplyPlan, ApplyReport, ArtworkPatch,
+    ArtworkPlannedChange, ArtworkSlot, BackupManifest, CatalogSort, RestoreReport, SteamAccount,
+    VdfMap, VdfValue,
 };
 
 pub fn sorts(s: &Strings) -> [(CatalogSort, &'static str); 4] {
@@ -39,51 +40,209 @@ pub fn appinfo_filename(shard: Option<u8>) -> String {
     shard.map_or_else(|| "appinfo.vdf".into(), smf_vdf::shard_filename)
 }
 
+pub fn account_label(account: &SteamAccount) -> String {
+    account
+        .persona_name
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+        .or(account.account_name.as_deref())
+        .filter(|name| !name.trim().is_empty())
+        .map_or_else(
+            || account.account_id.clone(),
+            |name| format!("{name} · {}", account.account_id),
+        )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArtworkStatus {
+    PendingCustom,
+    PendingClear,
+    Custom,
+    Official,
+    Missing,
+}
+
+pub fn artwork_status(detail: &AppDetail, slot: ArtworkSlot) -> ArtworkStatus {
+    match detail.patch.as_ref().and_then(|p| p.artwork.get(&slot)) {
+        Some(ArtworkPatch::Set { .. }) => ArtworkStatus::PendingCustom,
+        Some(ArtworkPatch::Clear) => ArtworkStatus::PendingClear,
+        None if detail.custom_grid.get(slot).is_some() => ArtworkStatus::Custom,
+        None if detail.official_artwork.get(slot).is_some() => ArtworkStatus::Official,
+        None => ArtworkStatus::Missing,
+    }
+}
+
+pub fn pending_count(detail: &AppDetail) -> usize {
+    detail.pending_changes.len() + detail.pending_artwork_changes.len()
+}
+
+fn filenames<'a>(paths: impl IntoIterator<Item = &'a std::path::PathBuf>) -> String {
+    paths
+        .into_iter()
+        .filter_map(|path| path.file_name())
+        .map(|name| name.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+pub fn artwork_tooltip(detail: &AppDetail, slot: ArtworkSlot, s: &Strings) -> String {
+    let mut lines = Vec::new();
+    if let Some(path) = detail.artwork.get(slot) {
+        lines.push(path.display().to_string());
+    }
+    if let Some(patch) = detail.patch.as_ref().and_then(|p| p.artwork.get(&slot)) {
+        let target = match patch {
+            ArtworkPatch::Set {
+                width,
+                height,
+                format,
+                ..
+            } => {
+                lines.push(format!("{width}×{height} {}", format.ext().to_uppercase()));
+                slot.grid_filename(detail.appid, *format)
+            }
+            ArtworkPatch::Clear => detail
+                .pending_artwork_changes
+                .iter()
+                .find(|change| change.slot == slot)
+                .map_or_else(
+                    || slot.grid_filenames(detail.appid).join(", "),
+                    |change| filenames(&change.remove_files),
+                ),
+        };
+        lines.push(format!("{} · {target}", s.grid_target));
+    }
+    lines.join("\n")
+}
+
+pub fn artwork_change(change: &ArtworkPlannedChange, s: &Strings) -> String {
+    match &change.patch {
+        ArtworkPatch::Clear => format!("{} · {}", s.clear_artwork, filenames(&change.remove_files)),
+        ArtworkPatch::Set { .. } => {
+            let target = filenames(&change.target_path);
+            let mut line = format!("{} · {target}", s.set_artwork);
+            if !change.existing_files.is_empty() {
+                line.push_str(&format!(
+                    "   ·   {} {}",
+                    s.replaces,
+                    filenames(&change.existing_files)
+                ));
+            }
+            line
+        }
+    }
+}
+
+pub fn can_compact(plan: &ApplyPlan) -> bool {
+    matches!(plan.version, AppInfoVersion::V41 | AppInfoVersion::V42)
+        && (!plan.shards.is_empty() || !plan.monolithic_apps.is_empty())
+}
+
 pub fn apply_summary(plan: &ApplyPlan, s: &Strings) -> String {
     let apps = s.app_count(plan.total_changed_apps());
-    if plan.version == AppInfoVersion::V42 {
+    let mut summary = if !plan.shards.is_empty() {
         let shards = s.shard_count(plan.total_changed_shards());
         if s.zh() {
             format!("{apps}，共 {shards}")
         } else {
             format!("{apps} across {shards}")
         }
+    } else if plan.monolithic_apps.is_empty() {
+        apps
     } else if s.zh() {
         format!("{apps}，位于 appinfo.vdf")
     } else {
         format!("{apps} in appinfo.vdf")
+    };
+    if !plan.artwork_changes.is_empty() {
+        summary.push_str(&format!(
+            "  ·  {}",
+            s.artwork_count(plan.artwork_changes.len())
+        ));
+    }
+    summary
+}
+
+pub fn artwork_only(backup: &BackupManifest) -> bool {
+    backup.shards.is_empty() && backup.monolithic.is_none() && backup.artwork.is_some()
+}
+
+pub fn backup_compatible(backup: &BackupManifest, version: Option<AppInfoVersion>) -> bool {
+    artwork_only(backup) || version == Some(backup.appinfo_version())
+}
+
+pub fn backup_badge(backup: &BackupManifest, s: &Strings) -> String {
+    let version = version_label(backup.appinfo_version());
+    if artwork_only(backup) {
+        s.artwork.into()
+    } else if backup.artwork.is_some() {
+        format!("{version} + {}", s.artwork)
+    } else {
+        version.into()
     }
 }
 
 pub fn backup_summary(backup: &BackupManifest, s: &Strings) -> String {
-    match &backup.monolithic {
-        Some(record) => format!("appinfo.vdf ({})", version_label(record.version)),
-        None => s.shard_count(backup.shards.len()),
+    let mut parts = vec![];
+    if let Some(record) = &backup.monolithic {
+        parts.push(format!("appinfo.vdf ({})", version_label(record.version)));
+    } else if !backup.shards.is_empty() {
+        parts.push(s.shard_count(backup.shards.len()));
     }
+    if let Some(art) = &backup.artwork {
+        parts.push(s.artwork_count(art.slots.len()));
+        parts.push(format!("{} {}", s.steam_account, art.account_id));
+    }
+    parts.join("  ·  ")
 }
 
 pub fn changed_files(report: &ApplyReport, s: &Strings) -> String {
+    let mut lines = vec![];
     if report.touched_monolithic {
-        format!("{}  ·  appinfo.vdf", s.changed_file)
-    } else {
-        format!(
+        lines.push(format!("{}  ·  appinfo.vdf", s.changed_file));
+    } else if !report.touched_shards.is_empty() {
+        lines.push(format!(
             "{}  ·  {}",
             s.changed_shards,
             shard_names(&report.touched_shards)
-        )
+        ));
     }
+    if !report.artwork_changes.is_empty() {
+        let files = report
+            .artwork_changes
+            .iter()
+            .flat_map(|change| change.target_path.iter().chain(&change.remove_files));
+        lines.push(format!(
+            "{}  ·  {} {}  ·  {}",
+            s.artwork_count(report.artwork_changes.len()),
+            s.steam_account,
+            report.artwork_account_id.as_deref().unwrap_or(s.unknown),
+            s.changed_grid
+        ));
+        lines.push(filenames(files));
+    }
+    lines.join("\n")
 }
 
 pub fn restored_files(report: &RestoreReport, s: &Strings) -> String {
+    let mut lines = vec![];
     if report.restored_monolithic {
-        format!("{}  ·  appinfo.vdf", s.restored)
-    } else {
-        format!(
+        lines.push(format!("{}  ·  appinfo.vdf", s.restored));
+    } else if !report.restored_shards.is_empty() {
+        lines.push(format!(
             "{}  ·  {}",
             s.restored_shards,
             shard_names(&report.restored_shards)
-        )
+        ));
     }
+    if report.restored_artwork_slots != 0 {
+        lines.push(format!(
+            "{}  ·  {}",
+            s.restored,
+            s.artwork_count(report.restored_artwork_slots)
+        ));
+    }
+    lines.join("\n")
 }
 
 fn shard_names(shards: &[u8]) -> String {

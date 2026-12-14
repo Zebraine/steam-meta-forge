@@ -1,13 +1,13 @@
 use gpui_kit::{
-    component::{ActiveTheme, IconName, button::ButtonVariants, h_flex, tooltip::Tooltip, v_flex},
+    component::{ActiveTheme, IconName, button::ButtonVariants, h_flex, v_flex},
     prelude::FluentBuilder,
     *,
 };
-use smf_core::{AppArtwork, AppDetail, FieldChange};
+use smf_core::{AppDetail, ArtworkPatch, ArtworkPlannedChange, FieldChange};
 
 use super::Notice;
 use crate::{
-    format::{date, diff_value, display},
+    format::{artwork_change, date, diff_value, display, pending_count},
     views::{LibraryBrowser, dot, icon},
 };
 
@@ -56,7 +56,7 @@ impl LibraryBrowser {
             )
     }
 
-    pub(super) fn overview(&self, detail: &AppDetail) -> Div {
+    pub(super) fn overview(&self, detail: &AppDetail, cx: &Context<Self>) -> Div {
         let m = &detail.effective_metadata;
         let released = m.steam_release_date.or(m.original_release_date).map(date);
         let folder = detail
@@ -114,88 +114,7 @@ impl LibraryBrowser {
                     .child(metadata)
                     .child(languages),
             )
-            .child(
-                self.assets(&detail.artwork)
-                    .w(relative(0.36))
-                    .min_w(px(218.)),
-            )
-    }
-
-    fn assets(&self, art: &AppArtwork) -> Div {
-        let p = self.palette;
-        let assets = [
-            (self.strings.icon, &art.icon),
-            (self.strings.header, &art.header),
-            (self.strings.hero, &art.hero),
-            (self.strings.logo, &art.logo),
-            (self.strings.capsule, &art.capsule),
-        ];
-        let ready = assets.iter().filter(|(_, path)| path.is_some()).count();
-        self.card(
-            IconName::GalleryVerticalEnd,
-            format!("{}  ·  {ready}/5", self.strings.artwork),
-        )
-        .child(
-            v_flex()
-                .px(px(12.))
-                .py(px(5.))
-                .children(
-                    assets
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, (label, path))| {
-                            let color = if path.is_some() { p.installed } else { p.muted };
-                            let thumb = h_flex()
-                                .w(px(65.))
-                                .h(px(36.))
-                                .flex_shrink_0()
-                                .justify_center()
-                                .rounded(px(3.))
-                                .overflow_hidden()
-                                .bg(p.input)
-                                .when_some(path.as_deref(), |thumb, path| {
-                                    thumb.child(
-                                        img(path)
-                                            .image_cache(&self.artwork_cache)
-                                            .size_full()
-                                            .object_fit(ObjectFit::Contain)
-                                            .with_fallback(move || {
-                                                icon(IconName::CircleAlert, p.warning, 16.)
-                                                    .into_any_element()
-                                            }),
-                                    )
-                                })
-                                .when(path.is_none(), |thumb| {
-                                    thumb.child(icon(IconName::Frame, p.muted, 16.))
-                                });
-                            h_flex()
-                                .id(("asset", index))
-                                .h(px(54.))
-                                .gap(px(9.))
-                                .text_size(px(13.))
-                                .when_some(path.as_deref(), |row, path| {
-                                    let full_path = path.display().to_string();
-                                    row.tooltip(move |window, cx| {
-                                        Tooltip::new(full_path.clone()).build(window, cx)
-                                    })
-                                })
-                                .child(thumb)
-                                .child(div().flex_1().child(label))
-                                .child(
-                                    h_flex()
-                                        .gap(px(5.))
-                                        .text_color(p.secondary)
-                                        .text_size(px(11.))
-                                        .child(dot(color))
-                                        .child(if path.is_some() {
-                                            self.strings.ready
-                                        } else {
-                                            self.strings.missing
-                                        }),
-                                )
-                        }),
-                ),
-        )
+            .child(self.assets(detail, cx).w(relative(0.40)).min_w(px(316.)))
     }
 
     pub(super) fn pending_diff(&self, detail: &AppDetail, cx: &Context<Self>) -> Div {
@@ -211,7 +130,22 @@ impl LibraryBrowser {
             .gap(px(14.))
             .child(toolbar)
             .children(self.feedback());
-        if detail.pending_changes.is_empty() {
+        let no_account = detail.active_account.is_none()
+            && detail
+                .patch
+                .as_ref()
+                .is_some_and(|patch| patch.enabled && !patch.artwork.is_empty());
+        let body = body.when(no_account, |body| {
+            body.child(
+                div()
+                    .text_color(self.palette.warning)
+                    .child(self.strings.no_account),
+            )
+        });
+        if pending_count(detail) == 0 {
+            if no_account {
+                return body;
+            }
             return body.child(self.notice(
                 self.strings.no_changes,
                 self.strings.same_cache,
@@ -219,10 +153,67 @@ impl LibraryBrowser {
             ));
         }
         body.children(
+            self.artwork_changes(
+                &detail.pending_artwork_changes,
+                detail
+                    .active_account
+                    .as_ref()
+                    .map(|a| a.account_id.as_str()),
+            ),
+        )
+        .children(
             detail
                 .pending_changes
                 .iter()
                 .map(|item| self.change_card(item, cx)),
+        )
+    }
+
+    pub(in crate::views) fn artwork_changes(
+        &self,
+        changes: &[ArtworkPlannedChange],
+        account: Option<&str>,
+    ) -> Option<Div> {
+        if changes.is_empty() {
+            return None;
+        }
+        let p = self.palette;
+        let s = self.strings;
+        let title = format!(
+            "{}  ·  {} {}",
+            s.artwork,
+            s.steam_account,
+            account.unwrap_or(s.unknown)
+        );
+        Some(
+            self.card(IconName::GalleryVerticalEnd, title)
+                .children(changes.iter().map(|change| {
+                    let color = match change.patch {
+                        ArtworkPatch::Set { .. } => p.blue,
+                        ArtworkPatch::Clear => p.warning,
+                    };
+                    h_flex()
+                        .gap(px(10.))
+                        .px(px(14.))
+                        .py(px(9.))
+                        .border_t_1()
+                        .border_color(p.border)
+                        .text_size(px(13.))
+                        .child(dot(color))
+                        .child(format!(
+                            "{} {} · {}",
+                            s.app_id,
+                            change.appid,
+                            s.slot(change.slot)
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(color)
+                                .child(artwork_change(change, s)),
+                        )
+                })),
         )
     }
 

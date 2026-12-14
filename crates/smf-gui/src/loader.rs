@@ -3,7 +3,7 @@ use std::{io, path::PathBuf, sync::Arc};
 use clap::Parser;
 use smf_core::{
     AppConfigState, CoreError, ProfileStore, SmfWorkspace, SteamInstallation, default_backups_dir,
-    default_config_dir, resolve_steam_installation,
+    default_config_dir, discover_steam_accounts, resolve_steam_installation,
 };
 
 use crate::state::{LibrarySnapshot, Profiles};
@@ -82,10 +82,12 @@ impl Options {
         let workspace = SmfWorkspace::open(installation, store.config_root(), backups)?;
         let profiles = load_profiles(&workspace.profiles, None)?;
         let catalog = workspace.load_catalog(&profiles.patches)?;
+        let accounts = discover_steam_accounts(&workspace.installation.root)?;
         Ok(LibrarySnapshot {
             workspace: Arc::new(workspace),
+            accounts,
             profiles,
-            catalog,
+            catalog: Arc::new(catalog),
         })
     }
 }
@@ -100,9 +102,16 @@ pub fn save_settings(
         state.ui_language = draft.ui_language;
         state.preferred_languages = draft.preferred_languages;
         state.steam_root_override = draft.steam_root_override;
+        state.steam_account_id = draft.steam_account_id;
         state.interface = draft.interface;
         Ok(())
     })
+}
+
+pub fn settings_require_reload(previous: &AppConfigState, next: &AppConfigState) -> bool {
+    previous.steam_root_override != next.steam_root_override
+        || previous.steam_account_id != next.steam_account_id
+        || previous.preferred_languages != next.preferred_languages
 }
 
 pub fn load_profiles(store: &ProfileStore, target: Option<String>) -> Result<Profiles, CoreError> {

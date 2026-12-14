@@ -3,7 +3,7 @@ use std::{fs, path::Path};
 
 use clap::Parser;
 use sha1::{Digest, Sha1};
-use smf_core::{PatchState, PatchValue, ProfileStore, resolve_steam_installation};
+use smf_core::{ArtworkSlot, PatchState, PatchValue, ProfileStore, resolve_steam_installation};
 use smf_vdf::{
     KeyEncoding, MAGIC_V40, MAGIC_V41, MAGIC_V42, VdfMap, VdfValue, encode_binary, shard_filename,
     shard_index_for_app,
@@ -17,11 +17,13 @@ use crate::{
         save_launch_entries, toggle_app_patch_enabled,
     },
     format::{
-        appinfo_filename, apply_summary, backup_summary, changed_files, install_status,
-        metadata_fields, restored_files, version_label,
+        ArtworkStatus, account_label, appinfo_filename, apply_summary, artwork_change,
+        artwork_status, artwork_tooltip, backup_badge, backup_compatible, backup_summary,
+        can_compact, changed_files, install_status, metadata_fields, pending_count, restored_files,
+        version_label,
     },
-    loader::{Options, load_profiles},
-    workflow::apply_reviewed,
+    loader::{Options, load_profiles, save_settings, settings_require_reload},
+    workflow::{ArtworkEdit, apply_reviewed, tests::PNG},
 };
 
 fn app_map(name: &str, kind: &str) -> VdfMap {
@@ -410,6 +412,290 @@ fn editable(options: Options) -> GuiState {
         .load_app_detail(87, &library.profiles.patches)
         .unwrap();
     state
+}
+
+#[test]
+fn artwork_previews_and_counts_follow_the_profile_even_after_metadata_edits() {
+    use ArtworkSlot::*;
+    let (temp, options) = fixture();
+    let root = options.appinfo.as_ref().unwrap();
+    let official = root.join("appcache/librarycache/87_library_hero.jpg");
+    let grid = root.join("userdata/123/config/grid");
+    fs::create_dir_all(&grid).unwrap();
+    fs::write(&official, PNG).unwrap();
+    let custom = grid.join("87_hero.jpg");
+    fs::write(&custom, PNG).unwrap();
+    fs::write(root.join("appcache/librarycache/87_header.jpg"), PNG).unwrap();
+    let mut state = editable(options);
+    let detail = state.selected_detail.as_ref().unwrap();
+    assert_eq!(artwork_status(detail, Logo), ArtworkStatus::Missing);
+    assert_eq!(artwork_status(detail, Header), ArtworkStatus::Official);
+    assert_eq!(artwork_status(detail, Hero), ArtworkStatus::Custom);
+    assert_eq!(detail.artwork.hero.as_ref(), Some(&custom));
+    let library = state.library.take().unwrap();
+    let (library, cleared) = library
+        .edit_artwork(87, Hero, ArtworkEdit::Clear, &EN)
+        .unwrap();
+    assert_eq!(artwork_status(&cleared, Hero), ArtworkStatus::PendingClear);
+    assert_eq!(cleared.artwork.hero.as_ref(), Some(&official));
+    assert_eq!(pending_count(&cleared), 1);
+    assert!(artwork_change(&cleared.pending_artwork_changes[0], &EN).contains("87_hero.jpg"));
+    let image = temp.path().join("logo.png");
+    fs::write(&image, PNG).unwrap();
+    let (library, preview) = library
+        .edit_artwork(87, Logo, ArtworkEdit::Set(image.clone()), &EN)
+        .unwrap();
+    fs::remove_file(&image).unwrap();
+    let managed = preview.artwork.logo.clone().unwrap();
+    assert!(managed.starts_with(temp.path().join("config/artwork")));
+    assert_eq!(fs::read(&managed).unwrap(), PNG);
+    assert_eq!(artwork_status(&preview, Logo), ArtworkStatus::PendingCustom);
+    let tooltip = artwork_tooltip(&preview, Logo, &EN);
+    assert!(tooltip.contains("1×1 PNG") && tooltip.contains("87_logo.png"));
+    assert_eq!(pending_count(&preview), 2);
+    assert_eq!(
+        library.catalog.entries()[0].patch_state,
+        PatchState::Pending
+    );
+    state.finish_artwork(library, preview);
+    state
+        .mutate_active_profile(&EN, |patches, detail| {
+            patches.set_field(
+                detail.appid,
+                ["appinfo", "common", "name"],
+                PatchValue::String("New".into()),
+            );
+            Ok(())
+        })
+        .unwrap();
+    let preview = state.selected_detail.as_ref().unwrap();
+    assert_eq!(preview.artwork.logo.as_ref(), Some(&managed));
+    assert_eq!(pending_count(preview), 3);
+    let library = state.library.unwrap();
+    let (library, reverted) = library
+        .edit_artwork(87, Hero, ArtworkEdit::Revert, &EN)
+        .unwrap();
+    assert_eq!(reverted.artwork.hero.as_ref(), Some(&custom));
+    assert_eq!(reverted.artwork.logo.as_ref(), Some(&managed));
+    assert_eq!(pending_count(&reverted), 2);
+    let (_, reverted) = library
+        .edit_artwork(87, Logo, ArtworkEdit::Revert, &EN)
+        .unwrap();
+    assert_eq!(pending_count(&reverted), 1);
+    assert!(!managed.exists());
+}
+
+#[test]
+fn artwork_reload_respects_new_selections_and_the_modified_only_filter() {
+    let (temp, options) = fixture();
+    let image = temp.path().join("hero.png");
+    fs::write(&image, PNG).unwrap();
+    let mut state = editable(options);
+    state.start_loading(Loading::Artwork);
+    let library = state.library.as_ref().unwrap().clone();
+    state.select_app(142);
+    let (library, preview) = library
+        .edit_artwork(87, ArtworkSlot::Hero, ArtworkEdit::Set(image), &EN)
+        .unwrap();
+    assert!(preview.active_account.is_none());
+    assert!(preview.artwork.hero.is_some());
+    assert!(matches!(
+        library.workspace.plan_apply(&library.profiles.patches),
+        Err(smf_core::CoreError::SteamAccountNotFound(_))
+    ));
+    state.finish_artwork(library, preview);
+    assert!(state.loading.is_none());
+    assert_eq!(state.selected_appid, Some(142));
+    assert!(state.selected_detail.is_none());
+    state.toggle_modified_only();
+    assert_eq!(ids(&state), [87]);
+    let (library, preview) = state
+        .library
+        .as_ref()
+        .unwrap()
+        .clone()
+        .edit_artwork(87, ArtworkSlot::Hero, ArtworkEdit::Revert, &EN)
+        .unwrap();
+    state.finish_artwork(library, preview);
+    assert!(ids(&state).is_empty());
+    assert!(state.selected_appid.is_none() && state.selected_detail.is_none());
+}
+
+#[test]
+fn invalid_image_preserves_the_active_profile_and_preview() {
+    let (temp, options) = fixture();
+    let state = editable(options);
+    let library = state.library.unwrap();
+    let path = temp.path().join("bad.png");
+    fs::write(&path, b"corrupt").unwrap();
+    let edit = || {
+        library
+            .clone()
+            .edit_artwork(87, ArtworkSlot::Hero, ArtworkEdit::Set(path.clone()), &EN)
+    };
+    assert!(edit().is_err());
+    fs::File::create(&path)
+        .unwrap()
+        .set_len(32 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(edit().err().unwrap().contains("32 MiB"));
+    assert_eq!(
+        library.workspace.profiles.load_active_profile().unwrap(),
+        *library.profiles.patches
+    );
+    assert_eq!(pending_count(&state.selected_detail.unwrap()), 0);
+}
+
+#[test]
+fn artwork_only_and_combined_review_apply_and_restore() {
+    use crate::i18n::tr;
+    let zh = tr(smf_core::UiLanguage::ZhCn);
+    for combined in [false, true] {
+        let (temp, options) = fixture();
+        let root = options.appinfo.as_ref().unwrap();
+        let grid = root.join("userdata/123/config/grid");
+        fs::create_dir_all(&grid).unwrap();
+        let before = grid.join("87_hero.jpg");
+        let after = grid.join("87_hero.png");
+        fs::write(&before, b"previous").unwrap();
+        let image = temp.path().join("hero.png");
+        fs::write(&image, PNG).unwrap();
+        let shard = root.join("appcache/appinfo/appinfo_02.vdf");
+        let original = fs::read(&shard).unwrap();
+        if combined {
+            options
+                .profile_store()
+                .unwrap()
+                .set_active_profile("preview")
+                .unwrap();
+        }
+        let library = loaded(options).library.unwrap();
+        let (library, detail) = library
+            .edit_artwork(87, ArtworkSlot::Hero, ArtworkEdit::Set(image), &EN)
+            .unwrap();
+        let ws = &library.workspace;
+        let patches = &library.profiles.patches;
+        let plan = ws.plan_apply(patches).unwrap();
+        assert_eq!(plan.artwork_changes, detail.pending_artwork_changes);
+        assert_eq!(plan.artwork_account_id.as_deref(), Some("123"));
+        assert_eq!(can_compact(&plan), combined);
+        assert_eq!(plan.shards.is_empty(), !combined);
+        assert!(!plan.is_empty());
+        let summary = apply_summary(&plan, &EN);
+        assert!(summary.contains("1 artwork slot"));
+        assert_eq!(summary.contains("shard"), combined);
+        let action = artwork_change(&plan.artwork_changes[0], &EN);
+        assert!(action.contains("87_hero.png") && action.contains("87_hero.jpg"));
+        let report = apply_reviewed(
+            &EN,
+            ws,
+            patches,
+            &plan,
+            &smf_core::ApplyOptions {
+                force_while_steam_running: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!before.exists());
+        assert_eq!(fs::read(&after).unwrap(), PNG);
+        assert_eq!(fs::read(&shard).unwrap() != original, combined);
+        let changes = changed_files(&report, &EN);
+        assert!(changes.contains("87_hero.png") && changes.contains("87_hero.jpg"));
+        assert_eq!(changes.contains("shards"), combined);
+        let backup = ws.list_backups().unwrap().pop().unwrap();
+        assert!(backup_compatible(&backup, Some(AppInfoVersion::V42)));
+        for version in [AppInfoVersion::V40, AppInfoVersion::V41] {
+            assert_eq!(backup_compatible(&backup, Some(version)), !combined);
+        }
+        assert_eq!(
+            backup_badge(&backup, &EN),
+            if combined { "v42 + Artwork" } else { "Artwork" }
+        );
+        assert_eq!(
+            backup_badge(&backup, zh),
+            if combined {
+                "v42 + 封面图"
+            } else {
+                "封面图"
+            }
+        );
+        assert!(backup_summary(&backup, &EN).contains("Steam account 123"));
+        let restored = ws.restore_backup(&backup.id, true).unwrap();
+        assert_eq!(restored.restored_artwork_slots, 1);
+        assert!(restored_files(&restored, &EN).contains("1 artwork slot"));
+        assert_eq!(restored_files(&restored, &EN).contains("shards"), combined);
+        assert_eq!(fs::read(before).unwrap(), b"previous");
+        assert!(!after.exists());
+        assert_eq!(fs::read(&shard).unwrap(), original);
+    }
+}
+
+#[test]
+fn account_settings_reload_the_catalog_detail_and_apply_target() {
+    let (_temp, options) = fixture();
+    let root = options.appinfo.as_ref().unwrap();
+    fs::create_dir_all(root.join("config")).unwrap();
+    fs::write(
+        root.join("config/loginusers.vdf"),
+        r#""users" {
+        "76561197960265730" { "PersonaName" "Recent" "MostRecent" "1" }
+        "76561197960265729" { "AccountName" "Other" }
+    }"#,
+    )
+    .unwrap();
+    let grid = root.join("userdata/1/config/grid");
+    fs::create_dir_all(&grid).unwrap();
+    fs::write(grid.join("87_hero.png"), PNG).unwrap();
+    let store = options.profile_store().unwrap();
+    store
+        .clear_artwork("default", 87, ArtworkSlot::Hero)
+        .unwrap();
+    let mut state = editable(options.clone());
+    let library = state.library.as_ref().unwrap();
+    assert_eq!(account_label(&library.accounts[0]), "Recent · 2");
+    assert_eq!(account_label(&library.accounts[1]), "Other · 1");
+    assert_eq!(
+        library.catalog.entries()[0].patch_state,
+        PatchState::Enabled
+    );
+    assert_eq!(pending_count(state.selected_detail.as_ref().unwrap()), 0);
+    for account in [Some("1"), None] {
+        let previous = store.load_state().unwrap();
+        let mut draft = previous.clone();
+        draft.steam_account_id = account.map(str::to_owned);
+        let saved = save_settings(&store, draft).unwrap();
+        assert!(settings_require_reload(&previous, &saved));
+        assert_eq!(
+            options.load_settings().unwrap().steam_account_id.as_deref(),
+            account
+        );
+        let library = options
+            .clone()
+            .load(
+                state.installation().cloned(),
+                &mut state.discovered_installations,
+            )
+            .unwrap();
+        state.set_library(library);
+        assert!(state.selected_detail.is_none());
+        let library = state.library.as_ref().unwrap();
+        let ws = &library.workspace;
+        let detail = ws
+            .load_app_detail(87, &library.profiles.patches)
+            .unwrap()
+            .unwrap();
+        let target = account.unwrap_or("2");
+        assert_eq!(detail.active_account.as_ref().unwrap().account_id, target);
+        assert_eq!(pending_count(&detail), usize::from(account.is_some()));
+        assert_eq!(
+            library.catalog.entries()[0].patch_state == PatchState::Pending,
+            account.is_some()
+        );
+        let plan = ws.plan_apply(&library.profiles.patches).unwrap();
+        assert_eq!(plan.artwork_account_id.as_deref(), Some(target));
+        assert_eq!(plan.artwork_changes, detail.pending_artwork_changes);
+    }
 }
 
 fn monolithic_round_trip(magic: u32, label: &str) {

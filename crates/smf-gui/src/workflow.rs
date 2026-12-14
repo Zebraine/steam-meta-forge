@@ -1,10 +1,63 @@
-use std::path::Path;
-
-use smf_core::{
-    ApplyOptions, ApplyPlan, ApplyReport, PatchSet, ProfileStore, SmfWorkspace, validate_profile_id,
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
 };
 
-use crate::{i18n::Strings, loader::load_profiles, state::Profiles};
+use smf_core::{
+    AppDetail, ApplyOptions, ApplyPlan, ApplyReport, ArtworkSlot, CoreError, PatchSet,
+    ProfileStore, SmfWorkspace, validate_profile_id,
+};
+
+use crate::{
+    i18n::Strings,
+    loader::load_profiles,
+    state::{LibrarySnapshot, Profiles},
+};
+
+pub enum ArtworkEdit {
+    Set(PathBuf),
+    Clear,
+    Revert,
+}
+
+impl LibrarySnapshot {
+    // Keep image decoding, asset verification and the catalog's grid checks off the UI thread.
+    pub fn edit_artwork(
+        mut self,
+        appid: u32,
+        slot: ArtworkSlot,
+        edit: ArtworkEdit,
+        s: &Strings,
+    ) -> Result<(Self, AppDetail), String> {
+        let store = &self.workspace.profiles;
+        let id = &self.profiles.active_profile_id;
+        self.profiles.ensure_current(store, s)?;
+        match edit {
+            ArtworkEdit::Set(path) => store
+                .set_artwork_from_file(id, appid, slot, &path)
+                .map(|_| ()),
+            ArtworkEdit::Clear => store.clear_artwork(id, appid, slot),
+            ArtworkEdit::Revert => store.revert_artwork(id, appid, slot),
+        }
+        .map_err(|e| s.error(&e))?;
+        self.profiles = load_profiles(store, None).map_err(|e| s.error(&e))?;
+        Arc::make_mut(&mut self.catalog).refresh_patch_states(&self.profiles.patches);
+        let detail = self
+            .workspace
+            .load_app_detail(appid, &self.profiles.patches)
+            .map_err(|e| s.error(&e))?
+            .ok_or(s.cache_missing)?;
+        Ok((self, detail))
+    }
+}
+
+pub fn export_filename(id: &str, patches: &PatchSet) -> String {
+    if patches.referenced_artwork_assets().is_empty() {
+        format!("{id}.json")
+    } else {
+        format!("{id}.smf.zip")
+    }
+}
 
 pub fn can_write(steam_pids: &[u32], force: bool) -> bool {
     steam_pids.is_empty() || force
@@ -93,9 +146,16 @@ impl ProfileAction {
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("vdf"))
                 {
-                    return Err(s.export_json.into());
+                    return Err(s.export_vdf_error.into());
                 }
-                store.export_profile(source, path)
+                match store.export_profile(source, path) {
+                    Err(CoreError::InvalidSetting(message))
+                        if message.contains("managed artwork") =>
+                    {
+                        return Err(s.bundle_required.into());
+                    }
+                    result => result,
+                }
             }
             Self::Import => store.import_profile(path, id, overwrite).map(|_| ()),
         };
@@ -105,11 +165,77 @@ impl ProfileAction {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::i18n::EN;
     use smf_core::PatchValue;
     use tempfile::tempdir;
+
+    // A synthetic one-pixel RGB image, decoded and validated by smf-core.
+    pub const PNG: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2,
+        0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 248, 80, 204, 13, 0,
+        3, 197, 1, 111, 15, 203, 15, 77, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+
+    #[test]
+    fn managed_artwork_requires_a_bundle_and_survives_import_into_an_empty_store() {
+        use std::fs;
+        let root = tempdir().unwrap();
+        let store = ProfileStore::open(root.path().join("source")).unwrap();
+        store.ensure_initialized().unwrap();
+        let mut patches = store.create_profile("demo", None).unwrap();
+        patches.set_field(87, ["name"], PatchValue::String("Demo".into()));
+        store.save_profile("demo", &patches).unwrap();
+        assert_eq!(export_filename("demo", &patches), "demo.json");
+        let source = root.path().join("input.png");
+        fs::write(&source, PNG).unwrap();
+        store
+            .set_artwork_from_file("demo", 87, ArtworkSlot::Hero, &source)
+            .unwrap();
+        let patches = store.load_profile("demo").unwrap();
+        let filename = export_filename("demo", &patches);
+        assert_eq!(filename, "demo.smf.zip");
+        let export = |file: &Path| {
+            ProfileAction::Export("demo".into()).execute(
+                &EN,
+                &store,
+                "",
+                "",
+                file.to_str().unwrap(),
+                false,
+            )
+        };
+        let json = root.path().join("demo.json");
+        assert_eq!(export(&json).err().unwrap(), EN.bundle_required);
+        assert!(!json.exists());
+        let bundle = root.path().join(filename);
+        export(&bundle).unwrap();
+        assert!(fs::read(&bundle).unwrap().starts_with(b"PK\x03\x04"));
+        let destination = ProfileStore::open(root.path().join("target")).unwrap();
+        destination.ensure_initialized().unwrap();
+        let imported = ProfileAction::Import
+            .execute(
+                &EN,
+                &destination,
+                "default",
+                "",
+                bundle.to_str().unwrap(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(*imported.patches, patches);
+        let (hash, format) = imported
+            .patches
+            .referenced_artwork_assets()
+            .pop_first()
+            .unwrap();
+        let asset = destination
+            .artwork_store()
+            .verify_asset(&hash, format)
+            .unwrap();
+        assert_eq!(fs::read(asset).unwrap(), PNG);
+    }
 
     #[test]
     fn steam_requires_explicit_force_and_backup_defaults_on() {

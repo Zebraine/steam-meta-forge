@@ -1,3 +1,4 @@
+mod artwork;
 mod launch;
 mod metadata;
 mod raw;
@@ -12,7 +13,7 @@ use smf_core::AppDetail;
 
 use super::{LibraryBrowser, dot, icon};
 use crate::{
-    format::{appinfo_filename, install_status},
+    format::{appinfo_filename, install_status, pending_count},
     state::{DetailTab, Loading},
 };
 
@@ -27,11 +28,12 @@ impl LibraryBrowser {
         let p = self.palette;
         let state = &self.state;
         let pane = v_flex().flex_1().min_w_0().bg(p.content).overflow_hidden();
-        if let Some(loading) = state.loading {
-            let message = match loading {
-                Loading::Scan => self.strings.scanning,
-                Loading::SwitchProfile => self.strings.switching,
-            };
+        let message = match state.loading {
+            Some(Loading::Scan) => Some(self.strings.scanning),
+            Some(Loading::SwitchProfile) => Some(self.strings.switching),
+            _ => None,
+        };
+        if let Some(message) = message {
             return pane.child(self.notice(message, self.strings.reading, Notice::Loading));
         }
 
@@ -114,7 +116,7 @@ impl LibraryBrowser {
                 .vertical_scrollbar(&self.detail_scroll)
         };
         let content = match state.active_tab {
-            DetailTab::Overview => scroll(self.overview(detail)),
+            DetailTab::Overview => scroll(self.overview(detail, cx)),
             DetailTab::Metadata => scroll(self.metadata(detail, cx)),
             DetailTab::LaunchMenu => scroll(self.launch_menu(detail, cx)),
             DetailTab::RawVdf => self.raw_vdf(cx),
@@ -311,11 +313,7 @@ impl LibraryBrowser {
                     ),
                     DetailTab::RawVdf => self.strings.raw_vdf.into(),
                     DetailTab::PendingDiff => {
-                        format!(
-                            "{} ({})",
-                            self.strings.pending_diff,
-                            detail.pending_changes.len()
-                        )
+                        format!("{} ({})", self.strings.pending_diff, pending_count(detail))
                     }
                 };
                 let selected = self.state.active_tab == tab;

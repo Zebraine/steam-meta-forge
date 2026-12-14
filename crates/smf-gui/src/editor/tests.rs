@@ -304,6 +304,19 @@ fn clearing_date_reverting_field_and_reset_preserve_other_edits() {
 }
 
 #[test]
+fn reverting_last_metadata_op_keeps_artwork() {
+    use smf_core::{ArtworkPatch, ArtworkSlot};
+    let mut patches = PatchSet::default();
+    patches.set_field(42, NAME, PatchValue::String("Edited".into()));
+    patches.set_artwork(42, ArtworkSlot::Hero, ArtworkPatch::Clear);
+    revert_metadata_field(&mut patches, 42, &NAME);
+    let patch = &patches.apps[&42];
+    assert!(patch.ops.is_empty());
+    assert_eq!(patch.patch_count(), 1);
+    assert_eq!(patch.artwork[&ArtworkSlot::Hero], ArtworkPatch::Clear);
+}
+
+#[test]
 fn note_only_and_disabled_empty_patches_are_retained() {
     let mut patches = PatchSet::default();
     let app = detail(&patches);

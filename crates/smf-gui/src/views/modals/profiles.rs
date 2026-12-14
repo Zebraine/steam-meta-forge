@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use gpui_kit::{
     component::{button::ButtonVariants, checkbox::Checkbox, h_flex, v_flex},
     prelude::FluentBuilder,
@@ -6,8 +8,11 @@ use gpui_kit::{
 
 use super::{LibraryBrowser, Modal, Panel};
 use crate::{
-    views::forms::{TextField, button},
-    workflow::ProfileAction,
+    views::{
+        forms::{TextField, button},
+        prompt_file,
+    },
+    workflow::{ProfileAction, export_filename},
 };
 
 #[derive(Default)]
@@ -21,6 +26,8 @@ struct ProfileForm {
     id: TextField,
     name: TextField,
     file: TextField,
+    suggested_name: String,
+    picker: Option<Task<()>>,
     overwrite: bool,
 }
 
@@ -48,6 +55,22 @@ impl LibraryBrowser {
         };
         *error = None;
         manager.success = None;
+        let suggested_name = match &action {
+            Some(ProfileAction::Export(source)) => {
+                let Some(library) = &self.state.library else {
+                    return;
+                };
+                match library.workspace.profiles.load_profile(source) {
+                    Ok(patches) => export_filename(source, &patches),
+                    Err(err) => {
+                        *error = Some(self.strings.error(&err));
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+            _ => self.strings.profile_file_hint.into(),
+        };
         manager.form = action.map(|action| {
             let (id, name) = match &action {
                 ProfileAction::Rename(source) => {
@@ -65,7 +88,9 @@ impl LibraryBrowser {
             Box::new(ProfileForm {
                 id: TextField::new(id, self.strings.profile_id, window, cx),
                 name: TextField::new(name, self.strings.optional_name, window, cx),
-                file: TextField::new("", "profile.json", window, cx),
+                file: TextField::new("", suggested_name.clone(), window, cx),
+                suggested_name,
+                picker: None,
                 action,
                 overwrite: false,
             })
@@ -78,6 +103,80 @@ impl LibraryBrowser {
             self.submit_profile(cx);
         }
         cx.notify();
+    }
+
+    fn browse_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Modal {
+            panel: Panel::Profiles(manager),
+            error,
+            ..
+        }) = &mut self.modal
+        else {
+            return;
+        };
+        let Some(form) = &mut manager.form else {
+            return;
+        };
+        let s = self.strings;
+        *error = None;
+        let selection = match form.action {
+            ProfileAction::Import => {
+                cx.foreground_executor()
+                    .spawn(prompt_file(s.import_profile, s, cx))
+            }
+            ProfileAction::Export(_) => {
+                let value = form.file.value(cx);
+                let path = Path::new(&value);
+                let directory = path
+                    .parent()
+                    .filter(|path| path.is_absolute())
+                    .map(Path::to_owned)
+                    .or_else(std::env::home_dir)
+                    .unwrap_or_default();
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(&form.suggested_name);
+                let picker = cx.prompt_for_new_path(&directory, Some(name));
+                cx.foreground_executor().spawn(async move {
+                    match picker.await {
+                        Ok(Ok(path)) => Ok(path),
+                        Ok(Err(error)) => Err(format!("{} {error}", s.browse_error)),
+                        Err(_) => Err(s.browse_error.into()),
+                    }
+                })
+            }
+            _ => return,
+        };
+        // Closing or replacing this form drops its pending picker continuation.
+        form.picker = Some(cx.spawn_in(window, async move |view, cx| {
+            let result = selection.await;
+            _ = view.update_in(cx, |view, window, cx| {
+                let Some(Modal {
+                    panel: Panel::Profiles(manager),
+                    error,
+                    ..
+                }) = &mut view.modal
+                else {
+                    return;
+                };
+                let Some(form) = &mut manager.form else {
+                    return;
+                };
+                match result {
+                    Ok(Some(path)) => match path.into_os_string().into_string() {
+                        Ok(value) => {
+                            form.file =
+                                TextField::new(value, form.suggested_name.clone(), window, cx)
+                        }
+                        Err(_) => *error = Some(s.path_encoding.into()),
+                    },
+                    Ok(None) => {}
+                    Err(message) => *error = Some(message),
+                }
+                cx.notify();
+            });
+        }));
     }
 
     fn submit_profile(&mut self, cx: &mut Context<Self>) {
@@ -173,10 +272,19 @@ impl LibraryBrowser {
                 matches!(action, ProfileAction::Import | ProfileAction::Export(_)),
                 |s| {
                     s.child(
-                        form.file
-                            .labeled(self.strings.json_path, p)
-                            .flex_none()
-                            .w_full(),
+                        div()
+                            .text_color(p.secondary)
+                            .text_size(px(13.))
+                            .child(self.strings.bundle_hint),
+                    )
+                    .child(
+                        h_flex()
+                            .items_end()
+                            .gap(px(10.))
+                            .child(form.file.labeled(self.strings.profile_path, p))
+                            .child(button("browse-profile", self.strings.browse).on_click(
+                                cx.listener(|view, _, window, cx| view.browse_profile(window, cx)),
+                            )),
                     )
                 },
             )
@@ -220,7 +328,7 @@ impl LibraryBrowser {
         };
         let p = self.palette;
         if let Some(form) = &panel.form {
-            return self.profile_form(form, cx);
+            return self.modal_scroll(modal, self.profile_form(form, cx));
         }
         let action =
             |key: &'static str, index: usize, label: &'static str, action: ProfileAction| {

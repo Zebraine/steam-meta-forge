@@ -16,8 +16,9 @@ use smf_core::{
 
 use super::{LibraryBrowser, Modal, Panel};
 use crate::{
+    format::account_label,
     i18n::{Strings, tr},
-    loader::save_settings,
+    loader::{save_settings, settings_require_reload},
     shortcuts::{ShortcutAction, format_shortcut_display},
     theme::{ThemeColorSlot, ThemePalette},
     views::{forms::button, icon},
@@ -301,8 +302,7 @@ impl LibraryBrowser {
         match store.and_then(|store| save_settings(&store, draft)) {
             Ok(config) => {
                 let root_changed = self.config.steam_root_override != config.steam_root_override;
-                let refresh =
-                    root_changed || self.config.preferred_languages != config.preferred_languages;
+                let refresh = settings_require_reload(&self.config, &config);
                 self.config = config;
                 if let Some(form) = self.settings_mut() {
                     form.saved = true;
@@ -438,6 +438,45 @@ impl LibraryBrowser {
             )
     }
 
+    fn account_selector(&self, form: &Settings, cx: &Context<Self>) -> Div {
+        let s = self.strings;
+        let selected = form.draft.steam_account_id.as_ref();
+        let mut choices = vec![(s.account_auto.to_owned(), None, selected.is_none())];
+        if let Some(library) = &self.state.library {
+            choices.extend(library.accounts.iter().map(|account| {
+                let mut label = account_label(account);
+                if account.most_recent {
+                    label.push_str(&format!(" · {}", s.most_recent));
+                }
+                (
+                    label,
+                    Some(account.account_id.clone()),
+                    selected == Some(&account.account_id),
+                )
+            }));
+        }
+        // A previously pinned account may have disappeared, preventing catalog load.
+        let label = choices
+            .iter()
+            .find(|(_, _, active)| *active)
+            .map(|(label, _, _)| label.clone())
+            .or_else(|| selected.cloned())
+            .unwrap_or_default();
+        self.settings_group(s.steam_account, s.account_hint)
+            .child(Self::menu(
+                button("steam-account", label.clone()).tooltip(label),
+                choices,
+                |view, account_id, cx| {
+                    if let Some(form) = view.settings_mut() {
+                        form.draft.steam_account_id = account_id;
+                        form.changed();
+                        cx.notify();
+                    }
+                },
+                cx,
+            ))
+    }
+
     fn general(&self, form: &Settings, cx: &Context<Self>) -> Div {
         let s = self.strings;
         let languages = h_flex()
@@ -460,6 +499,10 @@ impl LibraryBrowser {
             .child(
                 self.settings_group(s.interface_language, "")
                     .child(languages),
+            )
+            .when(
+                self.state.library.is_some() || self.config.steam_account_id.is_some(),
+                |body| body.child(self.account_selector(form, cx)),
             )
             .child(
                 self.settings_group(s.languages, s.languages_hint).child(

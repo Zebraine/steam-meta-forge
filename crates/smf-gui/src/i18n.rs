@@ -68,13 +68,24 @@ impl Strings {
             CoreError::AppInfoVersionMismatch { expected, found } => {
                 format!("AppInfo 格式不匹配，需要 {expected:?}，实际为 {found:?}")
             }
-            CoreError::Io(_)
-            | CoreError::Json(_)
-            | CoreError::Vdf(_)
-            | CoreError::SteamAccountNotFound(_)
-            | CoreError::InvalidArtwork(_)
-            | CoreError::Image(_)
-            | CoreError::Zip(_) => error.to_string(),
+            CoreError::SteamAccountNotFound(id) => {
+                if id.bytes().all(|b| b.is_ascii_digit()) {
+                    format!("找不到 Steam 账号 {id}。请在设置中重新选择账号。")
+                } else {
+                    self.no_account.into()
+                }
+            }
+            CoreError::InvalidArtwork(message) if message.contains("32 MiB") => {
+                "图片超过 32 MiB 的大小限制。".into()
+            }
+            CoreError::InvalidArtwork(message) => format!("图片无效 · {message}"),
+            CoreError::Image(_) => {
+                "无法读取图片。请检查文件是否损坏，支持 PNG、JPEG、WebP、BMP 和 GIF。".into()
+            }
+            CoreError::Zip(message) => format!("无法处理 ZIP 配置包 · {message}"),
+            CoreError::Io(message) => format!("文件读写失败 · {message}"),
+            CoreError::Json(message) => format!("JSON 格式无效 · {message}"),
+            CoreError::Vdf(_) => error.to_string(),
         }
     }
 
@@ -148,6 +159,24 @@ impl Strings {
             format!("{n} 个分片")
         } else {
             format!("{n} {}", if n == 1 { "shard" } else { "shards" })
+        }
+    }
+
+    pub fn artwork_count(&self, n: usize) -> String {
+        if self.zh() {
+            format!("{n} 个图片槽位")
+        } else {
+            format!("{n} artwork {}", if n == 1 { "slot" } else { "slots" })
+        }
+    }
+
+    pub fn slot(&self, slot: smf_core::ArtworkSlot) -> &'static str {
+        use smf_core::ArtworkSlot::*;
+        match slot {
+            Header => self.header,
+            Hero => self.hero,
+            Logo => self.logo,
+            Capsule => self.capsule,
         }
     }
 
@@ -302,7 +331,26 @@ strings! {
     hero: "Hero", "背景图";
     logo: "Logo", "标志";
     capsule: "Capsule", "封面图";
-    artwork: "Local artwork", "本地图片";
+    artwork: "Artwork", "封面图";
+    steam_account: "Steam account", "Steam 账号";
+    no_account: "A Steam account is required to apply artwork.", "未检测到 Steam 账号，暂时无法应用图片。";
+    account_auto: "Auto (Most Recent)", "自动（最近使用）";
+    most_recent: "Most recent", "最近使用";
+    account_hint: "Choose the account whose custom artwork you want to preview and update.", "选择要预览和更新自定义图片的 Steam 账号。";
+    modify: "Modify", "修改";
+    clear_artwork: "Clear", "清除";
+    clear_artwork_hint: "Remove custom artwork from Steam when you apply changes", "应用更改时移除 Steam 自定义图片，恢复官方图";
+    revert_artwork_hint: "Remove this artwork override from the profile", "从配置中移除此图片的更改";
+    choose_image: "Choose image", "选择图片";
+    saving_artwork: "Saving artwork…", "正在保存图片…";
+    pending_custom: "Pending custom", "待应用新图";
+    pending_clear: "Pending clear", "待恢复官方图";
+    custom_artwork: "Custom", "已自定义";
+    official: "Official", "官方图";
+    grid_target: "Grid file", "目标图片文件";
+    replaces: "Replaces", "替换原图";
+    set_artwork: "Set", "设置";
+    changed_grid: "Changed grid files", "已更改的图片文件";
     ready: "Ready", "可用";
     missing: "Missing", "缺失";
     review: "Review & Apply All…", "检查并应用全部更改…";
@@ -403,7 +451,13 @@ strings! {
     create_profile: "Create profile", "创建配置";
     import_profile: "Import profile", "导入配置";
     display_name: "Display Name", "显示名称";
-    json_path: "JSON file path", "JSON 文件路径";
+    profile_path: "Profile file path", "配置文件路径";
+    profile_file_hint: "profile.smf.zip or profile.json", "profile.smf.zip 或 profile.json";
+    browse: "Browse", "浏览";
+    browse_error: "Could not open the file picker.", "无法打开文件选择器。";
+    path_encoding: "Choose a path that can be displayed as text.", "请选择可显示为文本的文件路径。";
+    bundle_hint: "Profiles with custom images require .smf.zip. VDF-only profiles support .json and .smf.zip. Import detects either format automatically.", "含自定义图片的配置请导出为 .smf.zip。仅含 VDF 的配置可导出为 .json 或 .smf.zip。导入时会自动识别这两种格式。";
+    bundle_required: "Choose .smf.zip to include this profile’s custom images.", "此配置含自定义图片，请导出为 .smf.zip。";
     overwrite: "Overwrite existing", "覆盖已有配置";
     active: "Active", "当前使用";
     switch: "Switch", "切换";
@@ -490,7 +544,7 @@ strings! {
     profile_save_error: "Could not save profile", "无法保存配置";
     stale_diff: "The profile or Steam data changed. Reload and review the new diff.", "配置或 Steam 数据已更改，请重新加载并检查最新差异。";
     file_required: "Enter a profile file path.", "请填写配置文件路径。";
-    export_json: "Choose a JSON file for export. Steam VDF files cannot be export targets.", "请选择 JSON 文件作为导出目标，不能导出到 Steam VDF 文件。";
+    export_vdf_error: "Choose .json or .smf.zip for export. Steam VDF files cannot be export targets.", "请选择 .json 或 .smf.zip 作为导出目标，不能导出到 Steam VDF 文件。";
     launch_required: "ID and Executable are required.", "请填写启动 ID 和可执行文件。";
     launch_nul: "Launch fields cannot contain NUL.", "启动项字段不能包含空字符。";
     launch_gone: "Launch entry no longer exists.", "此启动项已不存在。";

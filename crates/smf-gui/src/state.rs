@@ -2,9 +2,9 @@ use crate::i18n::Strings;
 use std::sync::Arc;
 
 use smf_core::{
-    AppCatalog, AppCatalogEntry, AppDetail, AppInfoVersion, CatalogFilter, CatalogSort, PatchSet,
-    ProfileSummary, SmfWorkspace, SteamInstallation, apply_app_patch, diff_vdf, extract_metadata,
-    resolve_app_artwork,
+    AppCatalog, AppCatalogEntry, AppDetail, AppInfoVersion, ArtworkPreview, CatalogFilter,
+    CatalogSort, PatchSet, ProfileStore, ProfileSummary, SmfWorkspace, SteamAccount,
+    SteamInstallation, apply_app_patch, diff_vdf, extract_metadata, resolve_app_artwork,
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -27,22 +27,38 @@ impl DetailTab {
     ];
 }
 
+#[derive(Clone)]
 pub struct Profiles {
     pub summaries: Vec<ProfileSummary>,
     pub active_profile_id: String,
     pub patches: Arc<PatchSet>,
 }
 
+impl Profiles {
+    pub fn ensure_current(&self, store: &ProfileStore, s: &Strings) -> Result<(), String> {
+        let id = &self.active_profile_id;
+        if store.active_profile_id().map_err(|e| s.error(&e))? != *id
+            || store.load_profile(id).map_err(|e| s.error(&e))? != *self.patches
+        {
+            return Err(s.profile_changed.into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
 pub struct LibrarySnapshot {
     pub workspace: Arc<SmfWorkspace>,
     pub profiles: Profiles,
-    pub catalog: AppCatalog,
+    pub catalog: Arc<AppCatalog>,
+    pub accounts: Vec<SteamAccount>,
 }
 
 #[derive(Clone, Copy)]
 pub enum Loading {
     Scan,
     SwitchProfile,
+    Artwork,
 }
 
 pub struct GuiState {
@@ -112,19 +128,8 @@ impl GuiState {
         let workspace = &library.workspace;
         let store = &workspace.profiles;
         let id = &profiles.active_profile_id;
-        if store.active_profile_id().map_err(|e| s.error(&e))? != *id
-            || store.load_profile(id).map_err(|e| s.error(&e))? != *profiles.patches
-        {
-            return Err(s.profile_changed.into());
-        }
-        store
-            .save_profile(id, &updated)
-            .map_err(|e| format!("{} {id}. {}", s.profile_save_error, s.error(&e)))?;
-
-        detail.patch = patch.cloned();
-        detail.pending_changes = diff_vdf(&detail.raw_vdf, &effective);
-        detail.effective_metadata = extract_metadata(detail.appid, &effective);
-        detail.artwork = resolve_app_artwork(
+        profiles.ensure_current(store, s)?;
+        let official = resolve_app_artwork(
             &workspace.installation.librarycache_dir,
             detail.appid,
             &effective,
@@ -134,12 +139,31 @@ impl GuiState {
                 .map(String::as_str)
                 .collect::<Vec<_>>(),
         );
+        let preview = ArtworkPreview::resolve(
+            detail.appid,
+            official,
+            detail.active_account.clone(),
+            patch,
+            Some(&store.artwork_store()),
+        )
+        .map_err(|e| s.error(&e))?;
+        store
+            .save_profile(id, &updated)
+            .map_err(|e| format!("{} {id}. {}", s.profile_save_error, s.error(&e)))?;
+
+        detail.patch = patch.cloned();
+        detail.pending_changes = diff_vdf(&detail.raw_vdf, &effective);
+        detail.effective_metadata = extract_metadata(detail.appid, &effective);
+        detail.artwork = preview.artwork;
+        detail.official_artwork = preview.official_artwork;
+        detail.custom_grid = preview.custom_grid;
+        detail.pending_artwork_changes = preview.pending_artwork_changes;
         detail.effective_vdf = effective;
         if let Some(summary) = profiles.summaries.iter_mut().find(|s| &s.id == id) {
             summary.app_count = updated.apps.len();
             summary.enabled_app_count = updated.apps.values().filter(|p| p.enabled).count();
         }
-        library.catalog.refresh_patch_states(&updated);
+        Arc::make_mut(&mut library.catalog).refresh_patch_states(&updated);
         profiles.patches = Arc::new(updated);
         self.refilter(false);
         Ok(true)
@@ -165,6 +189,17 @@ impl GuiState {
         self.finish_loading();
     }
 
+    pub fn finish_artwork(&mut self, snapshot: LibrarySnapshot, detail: AppDetail) {
+        self.library = Some(snapshot);
+        self.loading = None;
+        self.refilter(false);
+        // A new selection made during ingestion owns its own detail task and drafts.
+        if self.selected_appid == Some(detail.appid) {
+            self.selected_detail = Some(detail);
+            self.detail_error = None;
+        }
+    }
+
     fn refresh_app_types(&mut self) {
         self.app_types = self.library.as_ref().map_or_else(Vec::new, |library| {
             library
@@ -183,7 +218,7 @@ impl GuiState {
 
     pub fn set_profiles(&mut self, profiles: Profiles) {
         if let Some(library) = &mut self.library {
-            library.catalog.refresh_patch_states(&profiles.patches);
+            Arc::make_mut(&mut library.catalog).refresh_patch_states(&profiles.patches);
             library.profiles = profiles;
         }
         self.finish_loading();

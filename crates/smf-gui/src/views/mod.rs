@@ -5,7 +5,7 @@ mod shortcuts;
 mod sidebar;
 mod top_bar;
 
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 use gpui_kit::{
     component::{
@@ -19,7 +19,8 @@ use gpui_kit::{
     *,
 };
 use smf_core::{
-    AppConfigState, SteamInstallation, detect_running_steam_pids, discover_steam_installations,
+    AppConfigState, ArtworkSlot, SteamInstallation, detect_running_steam_pids,
+    discover_steam_installations,
 };
 
 use crate::{
@@ -28,7 +29,28 @@ use crate::{
     loader::{Options, load_profiles},
     state::{DetailTab, GuiState, Loading},
     theme::ThemePalette,
+    workflow::ArtworkEdit,
 };
+
+fn prompt_file(
+    prompt: &'static str,
+    s: &'static Strings,
+    cx: &App,
+) -> impl Future<Output = Result<Option<PathBuf>, String>> + use<> {
+    let selection = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some(prompt.into()),
+    });
+    async move {
+        match selection.await {
+            Ok(Ok(paths)) => Ok(paths.and_then(|paths| paths.into_iter().next())),
+            Ok(Err(error)) => Err(format!("{} {error}", s.browse_error)),
+            Err(_) => Err(s.browse_error.into()),
+        }
+    }
+}
 
 pub struct LibraryBrowser {
     options: Options,
@@ -185,6 +207,81 @@ impl LibraryBrowser {
             self.list_scroll
                 .scroll_to_item(index, ScrollStrategy::Nearest);
         }
+    }
+
+    fn modify_artwork(&mut self, slot: ArtworkSlot, cx: &mut Context<Self>) {
+        let picker = prompt_file(self.strings.choose_image, self.strings, cx);
+        self.edit_artwork(
+            slot,
+            async move { Ok(picker.await?.map(ArtworkEdit::Set)) },
+            cx,
+        );
+    }
+
+    fn edit_artwork(
+        &mut self,
+        slot: ArtworkSlot,
+        action: impl Future<Output = Result<Option<ArtworkEdit>, String>> + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(library), Some(appid)) = (self.state.library.clone(), self.state.selected_appid)
+        else {
+            return;
+        };
+        if self.state.loading.is_some() || self.modal.is_some() {
+            return;
+        }
+        self.state.start_loading(Loading::Artwork);
+        self.editors.artwork_timer = None;
+        self.editors.artwork_feedback = None;
+        cx.notify();
+        let s = self.strings;
+        cx.spawn(async move |view, cx| {
+            let result = match action.await {
+                Ok(Some(edit)) => cx
+                    .background_spawn(async move { library.edit_artwork(appid, slot, edit, s) })
+                    .await
+                    .map(Some),
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
+            };
+            _ = view.update(cx, |view, cx| {
+                view.state.loading = None;
+                cx.notify();
+                match result {
+                    Ok(None) => {}
+                    Err(error) => {
+                        if view.state.selected_appid == Some(appid) {
+                            view.editors.artwork_feedback = Some(Err(error));
+                        }
+                    }
+                    Ok(Some((library, detail))) => {
+                        let previous = view.state.selected_appid;
+                        view.state.finish_artwork(library, detail);
+                        view.reveal_selection();
+                        if view.state.selected_appid != previous {
+                            view.load_detail(cx);
+                            return;
+                        }
+                        if view.state.selected_appid != Some(appid) {
+                            return;
+                        }
+                        // Keep unrelated drafts and the scroll position while replacing the preview.
+                        view.detail_task = None;
+                        view.artwork_cache = RetainAllImageCache::new(cx);
+                        view.editors.artwork_feedback = Some(Ok(()));
+                        view.editors.artwork_timer = Some(cx.spawn(async |view, cx| {
+                            cx.background_executor().timer(Duration::from_secs(3)).await;
+                            _ = view.update(cx, |view, cx| {
+                                view.editors.artwork_feedback = None;
+                                cx.notify();
+                            });
+                        }));
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn filter(&mut self, update: impl FnOnce(&mut GuiState), cx: &mut Context<Self>) {

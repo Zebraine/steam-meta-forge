@@ -4,11 +4,11 @@ use gpui_kit::{
     component::{Disableable, button::ButtonVariants, checkbox::Checkbox, h_flex, v_flex},
     *,
 };
-use smf_core::{AppInfoVersion, ApplyOptions, ApplyPlan, ApplyReport};
+use smf_core::{ApplyOptions, ApplyPlan, ApplyReport};
 
 use super::{LibraryBrowser, Modal, Panel};
 use crate::{
-    format::{app_ids, appinfo_filename, apply_summary, changed_files},
+    format::{app_ids, appinfo_filename, apply_summary, can_compact, changed_files},
     views::forms::button,
     workflow::{apply_reviewed, can_write},
 };
@@ -184,7 +184,10 @@ impl LibraryBrowser {
                             .iter()
                             .map(|change| self.change_card(change, cx)),
                     )
-            }));
+            }))
+            .children(
+                self.artwork_changes(&plan.artwork_changes, plan.artwork_account_id.as_deref()),
+            );
         let option =
             |id: &'static str, label: &'static str, checked, set: fn(&mut ApplyOptions, bool)| {
                 Checkbox::new(id)
@@ -210,7 +213,7 @@ impl LibraryBrowser {
                         panel.options.create_backup,
                         |o, v| o.create_backup = v,
                     ))
-                    .children((plan.version != AppInfoVersion::V40).then(|| {
+                    .children(can_compact(plan).then(|| {
                         option(
                             "compact",
                             self.strings.compact_strings,

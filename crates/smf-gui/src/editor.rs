@@ -172,7 +172,7 @@ fn prune(patches: &mut PatchSet, appid: u32) {
     if patches
         .apps
         .get(&appid)
-        .is_some_and(|p| p.enabled && p.ops.is_empty() && p.note.is_none())
+        .is_some_and(|p| p.enabled && p.patch_count() == 0 && p.note.is_none())
     {
         patches.remove_app(appid);
     }
