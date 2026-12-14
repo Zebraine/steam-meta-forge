@@ -12,7 +12,7 @@ use crate::{
     CliError,
     cli::{ApplyArgs, BackupCommand},
     output::{Output, tree},
-    paths::Paths,
+    paths::{Context, Paths},
 };
 
 fn change_value(w: &mut dyn Write, sign: char, value: Option<&VdfValue>) -> io::Result<()> {
@@ -32,8 +32,9 @@ fn remaining(w: &mut dyn Write, skipped: &[u32], unchanged: &[u32]) -> io::Resul
     writeln!(w, "Unchanged apps: {unchanged:?}")
 }
 
-pub fn diff(paths: &Paths, out: Output<'_>) -> Result<(), CliError> {
-    let plan = plan_apply(&paths.store()?, &paths.patches()?)?;
+pub fn diff(ctx: &Context<'_>, out: Output<'_>) -> Result<(), CliError> {
+    let patches = ctx.patches()?;
+    let plan = plan_apply(&ctx.store()?, &patches)?;
     out.show(&plan, |w| {
         if plan.is_empty() {
             writeln!(w, "No changes.")?;
@@ -53,7 +54,8 @@ pub fn diff(paths: &Paths, out: Output<'_>) -> Result<(), CliError> {
     })
 }
 
-pub fn apply(paths: &Paths, args: ApplyArgs, out: Output<'_>) -> Result<(), CliError> {
+pub fn apply(ctx: &Context<'_>, args: ApplyArgs, out: Output<'_>) -> Result<(), CliError> {
+    let patches = ctx.patches()?;
     let options = ApplyOptions {
         force_while_steam_running: args.force,
         create_backup: !args.no_backup,
@@ -61,14 +63,9 @@ pub fn apply(paths: &Paths, args: ApplyArgs, out: Output<'_>) -> Result<(), CliE
     };
     let backups = options
         .create_backup
-        .then(|| paths.backups_dir())
+        .then(|| ctx.paths.backups_dir())
         .transpose()?;
-    let report = apply_patches(
-        &paths.store()?,
-        &paths.patches()?,
-        backups.as_deref(),
-        &options,
-    )?;
+    let report = apply_patches(&ctx.store()?, &patches, backups.as_deref(), &options)?;
     if args.silent {
         return Ok(());
     }
@@ -93,6 +90,10 @@ struct BackupSummary {
 }
 
 pub fn backup(paths: &Paths, command: BackupCommand, out: Output<'_>) -> Result<(), CliError> {
+    // Backups are shared. Validate an explicit selection without requiring patches for recovery.
+    if let Some(id) = &paths.profile {
+        paths.profile_store()?.load_profile(id)?;
+    }
     let root = paths.backups_dir()?;
     match command {
         BackupCommand::List => {
@@ -136,7 +137,8 @@ pub fn backup(paths: &Paths, command: BackupCommand, out: Output<'_>) -> Result<
             if Path::new(&id).file_name() != Some(OsStr::new(&id)) {
                 return Err(CliError::Invalid(format!("invalid backup ID: {id:?}")));
             }
-            let report = restore_backup(&root.join(id), &paths.appinfo_dir()?, force)?;
+            let installation = paths.resolve()?.installation()?;
+            let report = restore_backup(&root.join(id), &installation.appinfo_dir, force)?;
             out.show(&report, |w| {
                 writeln!(w, "Restored backup: {}", report.backup_id)?;
                 writeln!(w, "Restored shards: {:?}", report.restored_shards)?;

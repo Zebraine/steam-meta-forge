@@ -26,6 +26,21 @@ impl Output<'_> {
     }
 }
 
+pub fn size_on_disk(out: &mut dyn Write, bytes: u64) -> io::Result<()> {
+    write!(out, "Size on disk: {bytes} bytes")?;
+    if bytes >= 1024 {
+        let mut size = bytes as f64;
+        for unit in ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"] {
+            size /= 1024.0;
+            if size < 1024.0 {
+                write!(out, " ({size:.2} {unit})")?;
+                break;
+            }
+        }
+    }
+    writeln!(out)
+}
+
 pub fn tree(out: &mut dyn Write, map: &VdfMap, indent: usize) -> io::Result<()> {
     for (key, value) in map.entries() {
         write!(out, "{:indent$}{key:?}: ", "")?;

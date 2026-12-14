@@ -12,6 +12,7 @@ mod cli;
 mod output;
 mod patch;
 mod paths;
+mod profile;
 
 #[cfg(test)]
 #[path = "../tests/support/mod.rs"]
@@ -51,21 +52,23 @@ pub fn run(args: Cli) -> Result<(), CliError> {
 
 fn run_to(args: Cli, writer: &mut dyn Write) -> Result<(), CliError> {
     let paths = &args.paths;
+    paths.validate()?;
     let out = Output {
         writer,
         json: args.json,
     };
     match args.command {
-        Command::Doctor => catalog::doctor(paths, out),
-        Command::List(filters) => catalog::list(paths, filters, out),
+        Command::Doctor => catalog::doctor(&paths.resolve()?, out),
+        Command::List(filters) => catalog::list(&paths.resolve()?, filters, out),
         Command::Inspect {
             appid,
             with_patch,
             raw,
-        } => catalog::inspect(paths, appid, with_patch, raw, out),
-        Command::Patch(command) => patch::run(paths, command, out),
-        Command::Diff => changes::diff(paths, out),
-        Command::Apply(options) => changes::apply(paths, options, out),
+        } => catalog::inspect(&paths.resolve()?, appid, with_patch, raw, out),
+        Command::Profile(command) => profile::run(&paths.profile_store()?, command, out),
+        Command::Patch(command) => patch::run(&paths.resolve()?, command, out),
+        Command::Diff => changes::diff(&paths.resolve()?, out),
+        Command::Apply(options) => changes::apply(&paths.resolve()?, options, out),
         Command::Backup(command) => changes::backup(paths, command, out),
     }
 }

@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use clap::{Args, Parser, Subcommand, ValueEnum, builder::NonEmptyStringValueParser};
 
 use crate::paths::Paths;
@@ -22,7 +24,7 @@ pub struct Cli {
 pub enum Command {
     /// Check the local cache, Steam processes, patches and backups.
     Doctor,
-    /// List apps in the cache, ordered by AppID.
+    /// List, filter and sort apps in the cache.
     List(ListArgs),
     /// Show an app's metadata and launch entries.
     Inspect {
@@ -34,7 +36,10 @@ pub enum Command {
         #[arg(long)]
         raw: bool,
     },
-    /// Manage the patch file without writing the Steam cache.
+    /// Manage patch profiles in the configuration directory.
+    #[command(subcommand)]
+    Profile(ProfileCommand),
+    /// Edit patches without writing the Steam cache.
     #[command(subcommand)]
     Patch(PatchCommand),
     /// Preview changes from all enabled patches.
@@ -48,7 +53,7 @@ pub enum Command {
 
 #[derive(Args)]
 pub struct ListArgs {
-    /// Match part of an AppID or name (case-insensitive).
+    /// Search AppID, names, developer or publisher (case-insensitive).
     #[arg(long, value_name = "TEXT")]
     pub query: Option<String>,
     /// Filter by common.type (case-insensitive).
@@ -57,8 +62,64 @@ pub struct ListArgs {
     /// Only show apps with a configured patch, including disabled patches.
     #[arg(long)]
     pub modified_only: bool,
+    /// Only show apps present in Steam's library index.
+    #[arg(long)]
+    pub installed_only: bool,
+    /// Sort by ID or name, or put modified or installed apps first.
+    #[arg(long, value_enum, default_value = "appid")]
+    pub sort: ListSort,
     #[arg(long, value_name = "N")]
     pub limit: Option<usize>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum ListSort {
+    Appid,
+    Name,
+    Modified,
+    Installed,
+}
+
+#[derive(Subcommand)]
+pub enum ProfileCommand {
+    /// List all profiles and their patch counts.
+    List,
+    /// Show the active profile.
+    Current,
+    /// Make a profile active.
+    Use { id: String },
+    /// Create an empty profile.
+    Create {
+        id: String,
+        #[arg(long, value_name = "DISPLAY_NAME")]
+        name: Option<String>,
+    },
+    /// Copy a profile and its patches.
+    Clone {
+        from_id: String,
+        new_id: String,
+        #[arg(long, value_name = "DISPLAY_NAME")]
+        name: Option<String>,
+    },
+    /// Rename a profile, preserving its active status.
+    Rename {
+        old_id: String,
+        new_id: String,
+        #[arg(long, value_name = "DISPLAY_NAME")]
+        name: Option<String>,
+    },
+    /// Delete an inactive profile.
+    Delete { id: String },
+    /// Write a profile to a standalone patch file.
+    Export { id: String, dest: PathBuf },
+    /// Load a profile from a standalone patch file.
+    Import {
+        src: PathBuf,
+        id: String,
+        /// Replace an existing profile.
+        #[arg(long)]
+        overwrite: bool,
+    },
 }
 
 #[derive(Args)]

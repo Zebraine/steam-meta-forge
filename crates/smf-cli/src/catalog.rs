@@ -1,23 +1,52 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use smf_core::{
-    AppMetadataView, V42Store, VdfValue, detect_running_steam_pids, extract_metadata, list_backups,
+    AppArtwork, AppCatalog, AppMetadataView, CatalogFilter, CatalogSort, CoreError, PatchState,
+    SteamInstallKind, SteamInstallation, SteamLibraryIndex, V42Store, detect_running_steam_pids,
+    extract_metadata, list_backups, resolve_app_artwork,
 };
 
 use crate::{
     CliError,
-    cli::ListArgs,
+    cli::{ListArgs, ListSort},
     output::{self, Output},
-    paths::{Paths, load_patches},
+    paths::{Context, PatchSource, load_app},
 };
 
+fn load_library(installation: &SteamInstallation) -> Result<SteamLibraryIndex, CliError> {
+    SteamLibraryIndex::load_optional_from_steam_root(&installation.root).map_err(|source| {
+        CliError::AtPath {
+            path: installation.libraryfolders_vdf.clone(),
+            source,
+        }
+    })
+}
+
 #[derive(Serialize)]
-struct DoctorReport {
+#[serde(tag = "mode", rename_all = "snake_case")]
+enum PatchMode<'a> {
+    Profile {
+        config_dir: &'a Path,
+        active_profile: &'a str,
+        selected_profile: &'a str,
+        profile_count: usize,
+    },
+    Standalone,
+}
+
+#[derive(Serialize)]
+struct DoctorReport<'a> {
+    steam_root: PathBuf,
+    kind: SteamInstallKind,
     appinfo_dir: PathBuf,
     shard_count: usize,
     app_count: usize,
+    library_count: usize,
+    installed_app_count: usize,
     steam_pids: Vec<u32>,
+    #[serde(flatten)]
+    mode: PatchMode<'a>,
     patches_path: PathBuf,
     patches_exists: bool,
     patch_count: usize,
@@ -25,30 +54,83 @@ struct DoctorReport {
     backup_count: usize,
 }
 
-pub fn doctor(paths: &Paths, out: Output<'_>) -> Result<(), CliError> {
-    let appinfo_dir = paths.appinfo_dir()?;
-    let store = V42Store::open(&appinfo_dir)?;
-    let patches_path = paths.patches_path()?;
-    let backups_dir = paths.backups_dir()?;
+pub fn doctor(ctx: &Context<'_>, out: Output<'_>) -> Result<(), CliError> {
+    let (mode, patches_path, patch_count) = match &ctx.source {
+        PatchSource::File(path) => (
+            PatchMode::Standalone,
+            path.to_path_buf(),
+            ctx.patches()?.apps.len(),
+        ),
+        PatchSource::Profile { store, id, state } => {
+            let profiles = store.list_profiles()?;
+            let mode = PatchMode::Profile {
+                config_dir: store.config_root(),
+                active_profile: &state.active_profile,
+                selected_profile: id,
+                profile_count: profiles.len(),
+            };
+            let selected = profiles
+                .into_iter()
+                .find(|p| p.id == *id)
+                .ok_or_else(|| CoreError::ProfileNotFound(id.clone()))?;
+            (mode, selected.path, selected.app_count)
+        }
+    };
+    let installation = ctx.installation()?;
+    let store = V42Store::open(&installation.appinfo_dir)?;
+    let library = load_library(&installation)?;
+    let backups_dir = ctx.paths.backups_dir()?;
     let report = DoctorReport {
-        appinfo_dir,
+        steam_root: installation.root,
+        kind: installation.kind,
+        appinfo_dir: installation.appinfo_dir,
         shard_count: store.list_shards_present().len(),
         app_count: store.list_app_ids()?.len(),
+        library_count: library.folders.len(),
+        installed_app_count: library.installed_app_ids().len(),
         steam_pids: detect_running_steam_pids(),
+        mode,
         patches_exists: patches_path.try_exists()?,
-        patch_count: load_patches(&patches_path)?.apps.len(),
         patches_path,
+        patch_count,
         backup_count: list_backups(&backups_dir)?.len(),
         backups_dir,
     };
     out.show(&report, |w| {
+        writeln!(w, "Steam root: {}", report.steam_root.display())?;
+        writeln!(w, "Kind: {:?}", report.kind)?;
         writeln!(w, "Appinfo: {}", report.appinfo_dir.display())?;
         writeln!(
             w,
             "v42 shards: {}    Apps: {}",
             report.shard_count, report.app_count
         )?;
+        writeln!(
+            w,
+            "Libraries: {}    Installed apps: {}",
+            report.library_count, report.installed_app_count
+        )?;
         writeln!(w, "Steam PIDs: {:?}", report.steam_pids)?;
+        match report.mode {
+            PatchMode::Standalone => writeln!(w, "Mode: standalone patch file")?,
+            PatchMode::Profile {
+                config_dir,
+                active_profile,
+                selected_profile,
+                profile_count,
+            } => {
+                writeln!(
+                    w,
+                    "Mode: profile    Config directory: {}",
+                    config_dir.display()
+                )?;
+                writeln!(
+                    w,
+                    "Profiles: {profile_count}    Active profile: {active_profile}"
+                )?;
+                writeln!(w, "Selected profile: {selected_profile}")?;
+            }
+        }
         let status = if report.patches_exists {
             "present"
         } else {
@@ -70,71 +152,78 @@ pub fn doctor(paths: &Paths, out: Output<'_>) -> Result<(), CliError> {
 }
 
 #[derive(Serialize)]
-struct AppSummary {
+struct AppSummary<'a> {
     appid: u32,
-    name: Option<String>,
-    app_type: Option<String>,
+    name: Option<&'a str>,
+    localized_name: Option<&'a str>,
+    app_type: Option<&'a str>,
+    installed: bool,
+    size_on_disk: Option<u64>,
+    icon_path: Option<&'a Path>,
     has_patch: bool,
+    patch_state: &'static str,
 }
 
-pub fn list(paths: &Paths, filters: ListArgs, out: Output<'_>) -> Result<(), CliError> {
-    let store = paths.store()?;
-    let patches = paths.patches()?;
-    let query = filters.query.map(|q| q.to_lowercase());
-    let mut rows = Vec::new();
-
-    // Load each shard once. Only name and type are needed for this view.
-    for index in store.list_shards_present() {
-        let shard = store.load_shard(index)?;
-        for entry in shard.entries() {
-            let appid = entry.appid;
-            let has_patch = patches.apps.contains_key(&appid);
-            if filters.modified_only && !has_patch {
-                continue;
-            }
-            let Some(vdf) = shard.parse_app(appid)? else {
-                continue;
-            };
-            let field = |key| {
-                vdf.get_path(&["appinfo", "common", key])
-                    .and_then(VdfValue::as_str)
-            };
-            let app_type = field("type");
-            let name = field("name");
-            if let Some(filter) = &filters.app_type
-                && !app_type.is_some_and(|t| t.eq_ignore_ascii_case(filter))
-            {
-                continue;
-            }
-            if let Some(q) = &query
-                && !appid.to_string().contains(q)
-                && !name.is_some_and(|n| n.to_lowercase().contains(q))
-            {
-                continue;
-            }
-            rows.push(AppSummary {
-                appid,
-                has_patch,
-                name: name.map(str::to_owned),
-                app_type: app_type.map(str::to_owned),
-            });
-        }
-    }
-    rows.sort_unstable_by_key(|row| row.appid);
-    if let Some(limit) = filters.limit {
-        rows.truncate(limit);
-    }
+pub fn list(ctx: &Context<'_>, args: ListArgs, out: Output<'_>) -> Result<(), CliError> {
+    let patches = ctx.patches()?;
+    let installation = ctx.installation()?;
+    let store = V42Store::open(&installation.appinfo_dir)?;
+    let library = load_library(&installation)?;
+    let catalog = AppCatalog::load(
+        &store,
+        &patches,
+        Some(&library),
+        out.json.then_some(installation.librarycache_dir.as_path()),
+        &ctx.languages(),
+    )?;
+    let filter = CatalogFilter {
+        query: args.query,
+        app_type: args.app_type,
+        installed_only: args.installed_only,
+        modified_only: args.modified_only,
+        sort_by: match args.sort {
+            ListSort::Appid => CatalogSort::AppIdAsc,
+            ListSort::Name => CatalogSort::NameAsc,
+            ListSort::Modified => CatalogSort::ModifiedFirst,
+            ListSort::Installed => CatalogSort::InstalledFirst,
+        },
+    };
+    let rows: Vec<_> = catalog
+        .filter(&filter)
+        .into_iter()
+        .take(args.limit.unwrap_or(usize::MAX))
+        .map(|entry| AppSummary {
+            appid: entry.appid,
+            name: entry.name.as_deref(),
+            localized_name: entry.localized_name.as_deref(),
+            app_type: entry.app_type.as_deref(),
+            installed: entry.installed,
+            size_on_disk: entry.size_on_disk,
+            icon_path: entry.icon_path.as_deref(),
+            has_patch: entry.patch_state != PatchState::None,
+            patch_state: match entry.patch_state {
+                PatchState::Enabled => "enabled",
+                PatchState::Disabled => "disabled",
+                PatchState::None => "-",
+            },
+        })
+        .collect();
 
     out.show(&rows, |w| {
-        writeln!(w, "{:>10} | {:<12} | PATCH | NAME", "APPID", "TYPE")?;
+        writeln!(
+            w,
+            "{:>10} | {:<12} | INSTALLED | PATCH    | NAME",
+            "APPID", "TYPE"
+        )?;
         for row in &rows {
             writeln!(
                 w,
-                "{:>10} | {:<12} | {:<5} | {}",
+                "{:>10} | {:<12} | {:<9} | {:<8} | {}",
                 row.appid,
-                row.app_type.as_deref().unwrap_or("-"),
-                if row.has_patch { "yes" } else { "-" },
-                row.name.as_deref().unwrap_or("-")
+                row.app_type.unwrap_or("-"),
+                if row.installed { "yes" } else { "-" },
+                row.patch_state,
+                row.localized_name.or(row.name).unwrap_or("-")
             )?;
         }
         Ok(())
@@ -142,29 +231,48 @@ pub fn list(paths: &Paths, filters: ListArgs, out: Output<'_>) -> Result<(), Cli
 }
 
 #[derive(Serialize)]
-struct Inspection {
+struct Inspection<'a> {
     #[serde(flatten)]
     metadata: AppMetadataView,
     patch_enabled: Option<bool>,
+    installed: bool,
+    install_folder: Option<&'a Path>,
+    size_on_disk: Option<u64>,
+    artwork: AppArtwork,
 }
 
 pub fn inspect(
-    paths: &Paths,
+    ctx: &Context<'_>,
     appid: u32,
     with_patch: bool,
     raw: bool,
     out: Output<'_>,
 ) -> Result<(), CliError> {
-    // Unpatched raw inspection works even if the patch file needs repair.
-    let patches = (!raw || with_patch).then(|| paths.patches()).transpose()?;
+    // Unpatched raw inspection works even when the default patch file needs repair.
+    let patches = (!raw || with_patch || ctx.paths.profile.is_some())
+        .then(|| ctx.patches())
+        .transpose()?;
     let patch = patches.as_ref().and_then(|set| set.apps.get(&appid));
-    let vdf = paths.app(appid, patch.filter(|_| with_patch))?;
+    let installation = ctx.installation()?;
+    let store = V42Store::open(&installation.appinfo_dir)?;
+    let vdf = load_app(&store, appid, patch.filter(|_| with_patch))?;
     if raw {
         return out.show(&vdf, |w| output::tree(w, &vdf, 0));
     }
+    let library = load_library(&installation)?;
+    let folder = library.install_folder_for_app(appid);
     let view = Inspection {
         metadata: extract_metadata(appid, &vdf),
         patch_enabled: patch.map(|p| p.enabled),
+        installed: folder.is_some(),
+        install_folder: folder.map(|f| f.path.as_path()),
+        size_on_disk: folder.and_then(|f| f.apps.get(&appid).copied()),
+        artwork: resolve_app_artwork(
+            &installation.librarycache_dir,
+            appid,
+            &vdf,
+            &ctx.languages(),
+        ),
     };
     out.show(&view, |w| {
         let status = match view.patch_enabled {
@@ -174,6 +282,17 @@ pub fn inspect(
         };
         let app = &view.metadata;
         writeln!(w, "AppID: {appid}    Patch: {status}")?;
+        writeln!(
+            w,
+            "Installed: {}",
+            if view.installed { "yes" } else { "no" }
+        )?;
+        if let Some(path) = view.install_folder {
+            writeln!(w, "Install folder: {}", path.display())?;
+        }
+        if let Some(size) = view.size_on_disk {
+            output::size_on_disk(w, size)?;
+        }
         for (key, value) in [
             ("Name", &app.name),
             ("Sort as", &app.sort_as),
@@ -183,15 +302,43 @@ pub fn inspect(
             ("OS", &app.oslist),
             ("Install directory", &app.installdir),
             ("Icon", &app.icon),
+            ("Controller support", &app.controller_support),
+            ("Release state", &app.release_state),
         ] {
             writeln!(w, "{key}: {}", value.as_deref().unwrap_or("-"))?;
         }
-        for (key, date) in [
-            ("Steam release date", app.steam_release_date),
-            ("Original release date", app.original_release_date),
+        for (key, number) in [
+            ("Parent AppID", app.parent_appid.map(i64::from)),
+            ("Steam release date", app.steam_release_date.map(i64::from)),
+            (
+                "Original release date",
+                app.original_release_date.map(i64::from),
+            ),
         ] {
-            let value = date.map_or_else(|| "-".to_owned(), |d| d.to_string());
+            let value = number.map_or_else(|| "-".to_owned(), |n| n.to_string());
             writeln!(w, "{key}: {value}")?;
+        }
+        if !app.localized_names.is_empty() {
+            writeln!(w, "Localized names:")?;
+            for (language, name) in &app.localized_names {
+                writeln!(w, "  {language}: {name}")?;
+            }
+        }
+        if view.artwork == AppArtwork::default() {
+            writeln!(w, "Artwork: none")?;
+        } else {
+            writeln!(w, "Artwork:")?;
+            for (key, path) in [
+                ("icon", &view.artwork.icon),
+                ("header", &view.artwork.header),
+                ("hero", &view.artwork.hero),
+                ("logo", &view.artwork.logo),
+                ("capsule", &view.artwork.capsule),
+            ] {
+                if let Some(path) = path {
+                    writeln!(w, "  {key}: {}", path.display())?;
+                }
+            }
         }
         output::launch_entries(w, &app.launch_entries)
     })

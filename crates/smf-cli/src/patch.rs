@@ -7,12 +7,11 @@ use crate::{
     CliError,
     cli::{FieldPath, LaunchArgs, MetaFields, PatchCommand, ValueType},
     output::{self, Output},
-    paths::{Paths, load_patches},
+    paths::{Context, load_app},
 };
 
-pub fn run(paths: &Paths, command: PatchCommand, out: Output<'_>) -> Result<(), CliError> {
-    let path = paths.patches_path()?;
-    let mut patches = load_patches(&path)?;
+pub fn run(ctx: &Context<'_>, command: PatchCommand, out: Output<'_>) -> Result<(), CliError> {
+    let mut patches = ctx.patches()?;
     let appid = match command {
         PatchCommand::List => return list(&patches, out),
         PatchCommand::SetMeta { appid, fields } => {
@@ -33,18 +32,18 @@ pub fn run(paths: &Paths, command: PatchCommand, out: Output<'_>) -> Result<(), 
             appid
         }
         PatchCommand::LaunchList { appid } => {
-            let entries = menu(paths, &patches, appid)?;
+            let entries = menu(ctx, &patches, appid)?;
             return out.show(&entries, |w| output::launch_entries(w, &entries));
         }
         PatchCommand::LaunchAdd(args) => {
             let appid = args.appid;
-            let mut entries = menu(paths, &patches, appid)?;
+            let mut entries = menu(ctx, &patches, appid)?;
             upsert_entry(&mut entries, args);
             patches.set_launch_entries(appid, entries);
             appid
         }
         PatchCommand::LaunchRemove { appid, entry_id } => {
-            let mut entries = menu(paths, &patches, appid)?;
+            let mut entries = menu(ctx, &patches, appid)?;
             let index = entries
                 .iter()
                 .position(|e| e.id == entry_id)
@@ -72,9 +71,7 @@ pub fn run(paths: &Paths, command: PatchCommand, out: Output<'_>) -> Result<(), 
             appid
         }
     };
-    patches
-        .save_to_file(&path)
-        .map_err(|source| CliError::AtPath { path, source })?;
+    ctx.save_patches(&patches)?;
     let result = PatchResult {
         appid,
         patch: patches.apps.get(&appid),
@@ -191,8 +188,8 @@ fn set_meta(patches: &mut PatchSet, appid: u32, fields: MetaFields) {
     }
 }
 
-fn menu(paths: &Paths, patches: &PatchSet, appid: u32) -> Result<Vec<LaunchEntry>, CliError> {
-    let vdf = paths.app(appid, patches.apps.get(&appid))?;
+fn menu(ctx: &Context<'_>, patches: &PatchSet, appid: u32) -> Result<Vec<LaunchEntry>, CliError> {
+    let vdf = load_app(&ctx.store()?, appid, patches.apps.get(&appid))?;
     Ok(extract_launch_entries(&vdf))
 }
 

@@ -1,3 +1,5 @@
+mod library;
+mod profiles;
 mod support;
 
 use std::{
@@ -13,28 +15,43 @@ use tempfile::TempDir;
 struct Sandbox {
     home: TempDir,
     store: V42Store,
+    options: &'static [&'static str],
 }
 
 impl Sandbox {
     fn new() -> Self {
-        let (home, store) = support::cache();
-        Self { home, store }
+        Self::with_options(&[])
     }
 
-    fn command(&self) -> Command {
+    fn with_options(options: &'static [&'static str]) -> Self {
+        let (home, store) = support::cache();
+        Self {
+            home,
+            store,
+            options,
+        }
+    }
+
+    fn base_command(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_smf"));
         let home = self.home.path();
         cmd.current_dir(home)
             .env("HOME", home)
             .env("XDG_CONFIG_HOME", home.join("cfg"))
             .env("XDG_DATA_HOME", home.join("data"))
-            .arg("--appinfo")
-            .arg(home.join(".local/share/Steam"));
+            .args(self.options);
         cmd
     }
 
-    fn patches(&self) -> PathBuf {
-        self.home.path().join("cfg/steam-meta-forge/patches.json")
+    fn command(&self) -> Command {
+        let mut cmd = self.base_command();
+        cmd.arg("--appinfo")
+            .arg(self.home.path().join(".local/share/Steam"));
+        cmd
+    }
+
+    fn config(&self) -> PathBuf {
+        self.home.path().join("cfg/steam-meta-forge")
     }
 
     fn backups(&self) -> PathBuf {
@@ -90,12 +107,22 @@ fn doctor_reports_cache_and_xdg_state_before_and_after_apply() {
     assert_eq!(info["shard_count"], 2);
     assert_eq!(info["app_count"], 3);
     assert!(info["steam_pids"].is_array());
-    assert_eq!(info["patches_path"], json!(s.patches()));
-    assert_eq!(info["patches_exists"], false);
+    assert_eq!(info["mode"], "profile");
+    assert_eq!(info["config_dir"], json!(s.config()));
+    assert_eq!(info["active_profile"], "default");
+    assert_eq!(info["selected_profile"], "default");
+    assert_eq!(info["profile_count"], 1);
+    assert_eq!(
+        info["patches_path"],
+        json!(s.config().join("profiles/default.json"))
+    );
+    assert_eq!(info["patches_exists"], true);
+    assert_eq!(info["library_count"], 0);
+    assert_eq!(info["installed_app_count"], 0);
     assert_eq!(info["patch_count"], 0);
     assert_eq!(info["backups_dir"], json!(s.backups()));
     assert_eq!(info["backup_count"], 0);
-    assert!(!s.patches().exists() && !s.backups().exists());
+    assert!(!s.config().join("patches.json").exists() && !s.backups().exists());
 
     s.rename("286", "New");
     s.ok(&["apply", "--force"]);
@@ -122,7 +149,7 @@ fn isolated_home_fallback_and_explicit_overrides() {
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
         report["patches_path"],
-        json!(home.join(".config/steam-meta-forge/patches.json"))
+        json!(home.join(".config/steam-meta-forge/profiles/default.json"))
     );
     assert_eq!(
         report["backups_dir"],
@@ -149,7 +176,7 @@ fn isolated_home_fallback_and_explicit_overrides() {
     ]);
     assert!(home.join("custom.json").is_file());
     assert!(home.join("snapshots").is_dir());
-    assert!(!s.patches().exists() && !s.backups().exists());
+    assert!(!s.config().exists() && !s.backups().exists());
 }
 
 #[test]
@@ -180,7 +207,11 @@ fn list_filters_cached_names_types_and_configured_patches() {
     assert_eq!(rows.as_array().unwrap().len(), 3);
     assert_eq!(rows[0]["appid"], 87);
     assert_eq!(rows[2]["has_patch"], false);
-    let expected = json!([{"appid":286,"app_type":"Game","has_patch":true,"name":"Orchard"}]);
+    let expected = json!([{
+        "appid":286,"app_type":"Game","has_patch":true,"name":"Orchard",
+        "installed":false,"patch_state":"disabled","localized_name":null,
+        "size_on_disk":null,"icon_path":null
+    }]);
     for filters in [
         &["list", "--modified-only"][..],
         &["list", "--query", "28"],
@@ -518,7 +549,7 @@ fn compact_rebuilds_the_string_table_and_no_backup_skips_creation() {
 
 #[test]
 fn invalid_arguments_fail_without_writing_or_panicking() {
-    let s = Sandbox::new();
+    let s = Sandbox::with_options(&["--patches", "patches.json"]);
     for args in [
         &["inspect"][..],
         &["inspect", "142"],
@@ -564,10 +595,9 @@ fn invalid_arguments_fail_without_writing_or_panicking() {
             value,
         ]);
     }
-    assert!(!s.patches().exists() && !s.backups().exists());
-    let bad_dir = Command::new(env!("CARGO_BIN_EXE_smf"))
-        .env("HOME", s.home.path())
-        .current_dir(s.home.path())
+    assert!(!s.home.path().join("patches.json").exists() && !s.backups().exists());
+    let bad_dir = s
+        .base_command()
         .args(["--appinfo", "missing", "doctor"])
         .output()
         .unwrap();
@@ -576,7 +606,7 @@ fn invalid_arguments_fail_without_writing_or_panicking() {
 
 #[test]
 fn silent_failures_and_invalid_patch_files_preserve_the_previous_bytes() {
-    let s = Sandbox::new();
+    let s = Sandbox::with_options(&["--patches", "patches.json"]);
     let original = s.shard(0);
     s.rename("286", "Before error");
     s.ok(&[
@@ -592,7 +622,8 @@ fn silent_failures_and_invalid_patch_files_preserve_the_previous_bytes() {
     assert!(error.contains("expected a map"), "{error}");
     assert_eq!(s.shard(0), original);
     assert!(!s.backups().exists());
-    fs::write(s.patches(), b"invalid json").unwrap();
+    let patches = s.home.path().join("patches.json");
+    fs::write(&patches, b"invalid json").unwrap();
     let raw: VdfMap = serde_json::from_value(s.json(&["inspect", "286", "--raw"])).unwrap();
     assert_eq!(raw, s.store.load_app(286).unwrap().unwrap().1);
     s.fail(&["inspect", "286", "--raw", "--with-patch"]);
@@ -601,7 +632,7 @@ fn silent_failures_and_invalid_patch_files_preserve_the_previous_bytes() {
             .contains("patches.json")
     );
     s.fail(&["apply", "-s", "--force"]);
-    assert_eq!(fs::read(s.patches()).unwrap(), b"invalid json");
+    assert_eq!(fs::read(patches).unwrap(), b"invalid json");
     assert_eq!(s.shard(0), original);
 }
 
