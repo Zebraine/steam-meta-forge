@@ -62,14 +62,27 @@ fn resolve_source(path: &Path, kind: SteamInstallKind) -> Result<SteamInstallati
     } else {
         parent_dir(&appinfo_path).to_owned()
     };
+    let root = steam_root_from_appinfo_dir(&appinfo_dir)?;
+    Ok(SteamInstallation {
+        libraryfolders_vdf: root.join("steamapps").join("libraryfolders.vdf"),
+        librarycache_dir: root.join("appcache").join("librarycache"),
+        root,
+        appinfo_path,
+        appinfo_version,
+        appinfo_dir,
+        kind,
+    })
+}
+
+pub(crate) fn steam_root_from_appinfo_dir(appinfo_dir: &Path) -> Result<PathBuf, CoreError> {
     // Expand short relative overrides only for root inference, preserving symlink spelling.
     let mut root = if appinfo_dir.is_relative()
         && !appinfo_dir.ends_with("appcache/appinfo")
         && !appinfo_dir.ends_with("appcache")
     {
-        std::path::absolute(&appinfo_dir)?
+        std::path::absolute(appinfo_dir)?
     } else {
-        appinfo_dir.clone()
+        appinfo_dir.to_owned()
     };
     if root.ends_with("appinfo") {
         root.pop();
@@ -80,15 +93,7 @@ fn resolve_source(path: &Path, kind: SteamInstallKind) -> Result<SteamInstallati
     if root.as_os_str().is_empty() {
         root.push(".");
     }
-    Ok(SteamInstallation {
-        libraryfolders_vdf: root.join("steamapps").join("libraryfolders.vdf"),
-        librarycache_dir: root.join("appcache").join("librarycache"),
-        root,
-        appinfo_path,
-        appinfo_version,
-        appinfo_dir,
-        kind,
-    })
+    Ok(root)
 }
 
 #[cfg(target_os = "linux")]

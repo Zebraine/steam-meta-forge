@@ -12,7 +12,15 @@ use smf_vdf::{
     shard_filename,
 };
 
-use crate::{CoreError, atomic_write, process::check_steam_stopped};
+use crate::{
+    ArtworkPlannedChange, ArtworkSlot, CoreError, SteamAccount,
+    apply::StagedWrite,
+    artwork::{check_grid_dir, grid_file_exists},
+    atomic_write,
+    process::check_steam_stopped,
+    steam_path::{parent_dir, steam_root_from_appinfo_dir},
+    steam_users::{grid_dir, valid_account_id},
+};
 
 const BACKUP_SCHEMA_VERSION: u32 = 1;
 const MANIFEST: &str = "manifest.json";
@@ -35,6 +43,28 @@ pub struct BackupMonolithicRecord {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct BackupGridFileRecord {
+    pub filename: String,
+    pub backup_path: PathBuf,
+    pub sha1_hex: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct BackupArtworkSlotRecord {
+    pub appid: u32,
+    pub slot: ArtworkSlot,
+    pub previous_files: Vec<BackupGridFileRecord>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct BackupArtworkRecord {
+    pub account_id: String,
+    pub grid_dir: PathBuf,
+    pub slots: Vec<BackupArtworkSlotRecord>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct BackupManifest {
     pub schema_version: u32,
     pub id: String,
@@ -45,6 +75,8 @@ pub struct BackupManifest {
     pub shards: Vec<BackupShardRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monolithic: Option<BackupMonolithicRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artwork: Option<BackupArtworkRecord>,
 }
 
 impl BackupManifest {
@@ -55,7 +87,14 @@ impl BackupManifest {
     }
 
     pub fn file_count(&self) -> usize {
-        self.shards.len() + usize::from(self.monolithic.is_some())
+        self.shards.len()
+            + usize::from(self.monolithic.is_some())
+            + self
+                .artwork
+                .iter()
+                .flat_map(|a| &a.slots)
+                .map(|s| s.previous_files.len())
+                .sum::<usize>()
     }
 }
 
@@ -65,6 +104,8 @@ pub struct RestoreReport {
     pub restored_shards: Vec<u8>,
     #[serde(default)]
     pub restored_monolithic: bool,
+    #[serde(default)]
+    pub restored_artwork_slots: usize,
     pub affected_apps: Vec<u32>,
 }
 
@@ -106,6 +147,7 @@ fn publish_backup(
         affected_apps: affected_apps.to_vec(),
         shards: Vec::new(),
         monolithic: None,
+        artwork: None,
     };
     // Publish the manifest last, so listing never shows an incomplete backup.
     let result = (|| {
@@ -125,26 +167,7 @@ pub fn create_backup(
     affected_apps: &[u32],
     backup_root: &Path,
 ) -> Result<BackupManifest, CoreError> {
-    let path = store.shard_path(0);
-    publish_backup(
-        path.parent().unwrap(),
-        affected_apps,
-        backup_root,
-        |dir, manifest| {
-            for shard in shards.iter().copied().collect::<BTreeSet<_>>() {
-                let filename = shard_filename(shard);
-                let bytes = fs::read(store.shard_path(shard))?;
-                atomic_write(&dir.join(&filename), &bytes)?;
-                manifest.shards.push(BackupShardRecord {
-                    shard,
-                    filename,
-                    sha1_hex: digest(&bytes),
-                    size_bytes: bytes.len() as u64,
-                });
-            }
-            Ok(())
-        },
-    )
+    BackupSource::Shards(store, shards).create(affected_apps, backup_root, None)
 }
 
 pub fn create_monolithic_backup(
@@ -160,26 +183,91 @@ pub fn create_monolithic_backup(
             found,
         });
     }
-    backup_monolithic_bytes(store, &bytes, affected_apps, backup_root)
+    BackupSource::Monolithic(store, Some(&bytes)).create(affected_apps, backup_root, None)
 }
 
-// Apply passes the exact snapshot it parsed, without reading the cache a second time.
-pub(crate) fn backup_monolithic_bytes(
-    store: &MonolithicStore,
-    bytes: &[u8],
-    affected_apps: &[u32],
-    backup_root: &Path,
-) -> Result<BackupManifest, CoreError> {
-    let source = crate::steam_path::parent_dir(store.path());
-    publish_backup(source, affected_apps, backup_root, |dir, manifest| {
-        atomic_write(&dir.join(MONOLITHIC), bytes)?;
-        manifest.monolithic = Some(BackupMonolithicRecord {
-            filename: MONOLITHIC.to_owned(),
-            version: store.version(),
-            sha1_hex: digest(bytes),
-            size_bytes: bytes.len() as u64,
+pub(crate) enum BackupSource<'a> {
+    Shards(&'a V42Store, &'a [u8]),
+    // Apply passes the snapshot it parsed. Artwork-only applies omit the VDF.
+    Monolithic(&'a MonolithicStore, Option<&'a [u8]>),
+}
+
+impl BackupSource<'_> {
+    pub(crate) fn create(
+        &self,
+        affected_apps: &[u32],
+        root: &Path,
+        artwork: Option<(&SteamAccount, &[ArtworkPlannedChange])>,
+    ) -> Result<BackupManifest, CoreError> {
+        let source = match self {
+            Self::Shards(store, _) => parent_dir(&store.shard_path(0)).to_owned(),
+            Self::Monolithic(store, _) => parent_dir(store.path()).to_owned(),
+        };
+        publish_backup(&source, affected_apps, root, |dir, manifest| {
+            match self {
+                Self::Shards(store, shards) => {
+                    for shard in shards.iter().copied().collect::<BTreeSet<_>>() {
+                        let filename = shard_filename(shard);
+                        let bytes = fs::read(store.shard_path(shard))?;
+                        atomic_write(&dir.join(&filename), &bytes)?;
+                        manifest.shards.push(BackupShardRecord {
+                            shard,
+                            filename,
+                            sha1_hex: digest(&bytes),
+                            size_bytes: bytes.len() as u64,
+                        });
+                    }
+                }
+                Self::Monolithic(store, Some(bytes)) => {
+                    atomic_write(&dir.join(MONOLITHIC), bytes)?;
+                    manifest.monolithic = Some(BackupMonolithicRecord {
+                        filename: MONOLITHIC.to_owned(),
+                        version: store.version(),
+                        sha1_hex: digest(bytes),
+                        size_bytes: bytes.len() as u64,
+                    });
+                }
+                Self::Monolithic(_, None) => {}
+            }
+            if let Some((account, changes)) = artwork.filter(|(_, changes)| !changes.is_empty()) {
+                manifest.artwork = Some(backup_artwork(dir, account, changes)?);
+            }
+            Ok(())
+        })
+    }
+}
+
+fn backup_artwork(
+    dir: &Path,
+    account: &SteamAccount,
+    changes: &[ArtworkPlannedChange],
+) -> Result<BackupArtworkRecord, CoreError> {
+    fs::create_dir(dir.join("artwork"))?;
+    let mut slots = Vec::new();
+    for change in changes {
+        let mut previous_files = Vec::new();
+        for path in &change.existing_files {
+            let filename = path.file_name().unwrap().to_string_lossy().into_owned();
+            let backup_path = Path::new("artwork").join(&filename);
+            let bytes = fs::read(path)?;
+            atomic_write(&dir.join(&backup_path), &bytes)?;
+            previous_files.push(BackupGridFileRecord {
+                filename,
+                backup_path,
+                sha1_hex: digest(&bytes),
+                size_bytes: bytes.len() as u64,
+            });
+        }
+        slots.push(BackupArtworkSlotRecord {
+            appid: change.appid,
+            slot: change.slot,
+            previous_files,
         });
-        Ok(())
+    }
+    Ok(BackupArtworkRecord {
+        account_id: account.account_id.clone(),
+        grid_dir: account.grid_dir.clone(),
+        slots,
     })
 }
 
@@ -260,12 +348,13 @@ fn restore_verified(
     version: AppInfoVersion,
 ) -> Result<RestoreReport, CoreError> {
     let found = manifest.appinfo_version();
-    if found != version {
+    if (manifest.monolithic.is_some() || !manifest.shards.is_empty()) && found != version {
         return Err(CoreError::AppInfoVersionMismatch {
             expected: version,
             found,
         });
     }
+    let mut verified = Vec::new();
     if let Some(record) = &manifest.monolithic {
         if record.filename != MONOLITHIC
             || !matches!(record.version, AppInfoVersion::V40 | AppInfoVersion::V41)
@@ -287,16 +376,9 @@ fn restore_verified(
                 "appinfo.vdf version does not match manifest".into(),
             ));
         }
-        atomic_write(target, &bytes)?;
-        return Ok(RestoreReport {
-            backup_id: manifest.id,
-            restored_shards: Vec::new(),
-            restored_monolithic: true,
-            affected_apps: manifest.affected_apps,
-        });
+        verified.push((target.to_owned(), bytes));
     }
     let mut seen = BTreeSet::new();
-    let mut verified = Vec::with_capacity(manifest.shards.len());
     for record in &manifest.shards {
         let shard = record.shard;
         let corrupt = |reason: String| CoreError::BackupCorrupted { shard, reason };
@@ -315,15 +397,91 @@ fn restore_verified(
         verified.push((target.join(filename), bytes));
     }
 
-    // Write only the bytes that passed verification, without reopening the backup.
-    fs::create_dir_all(target)?;
+    let mut removals = Vec::new();
+    let mut restored_artwork_slots = 0;
+    if let Some(artwork) = &manifest.artwork {
+        let appinfo_dir = if version == AppInfoVersion::V42 {
+            target
+        } else {
+            parent_dir(target)
+        };
+        // Use the selected installation, never a writable path supplied by a manifest.
+        let root = steam_root_from_appinfo_dir(appinfo_dir)?;
+        verify_artwork(backup_dir, &root, artwork, &mut verified, &mut removals)?;
+        restored_artwork_slots = artwork.slots.len();
+    }
+
+    // Stage only the bytes that passed verification, without reopening the backup.
+    let mut writes = Vec::new();
     for (path, bytes) in verified {
-        atomic_write(&path, &bytes)?;
+        fs::create_dir_all(parent_dir(&path))?;
+        writes.push(StagedWrite::bytes(&path, &bytes)?);
+    }
+    for write in writes {
+        write.commit()?;
+    }
+    for path in removals {
+        fs::remove_file(path)?;
     }
     Ok(RestoreReport {
         backup_id: manifest.id,
         restored_shards: seen.into_iter().collect(),
-        restored_monolithic: false,
+        restored_monolithic: manifest.monolithic.is_some(),
+        restored_artwork_slots,
         affected_apps: manifest.affected_apps,
     })
+}
+
+fn verify_artwork(
+    backup_dir: &Path,
+    root: &Path,
+    artwork: &BackupArtworkRecord,
+    verified: &mut Vec<(PathBuf, Vec<u8>)>,
+    removals: &mut Vec<PathBuf>,
+) -> Result<(), CoreError> {
+    if !valid_account_id(&artwork.account_id) || backup_dir.join("artwork").is_symlink() {
+        return Err(CoreError::InvalidBackup(
+            "invalid artwork account or directory".into(),
+        ));
+    }
+    let grid = grid_dir(root, &artwork.account_id);
+    check_grid_dir(&grid)?;
+    let mut seen = BTreeSet::new();
+    for slot in &artwork.slots {
+        if !seen.insert((slot.appid, slot.slot)) {
+            return Err(CoreError::InvalidBackup("duplicate artwork slot".into()));
+        }
+        let mut absent = BTreeSet::from(slot.slot.grid_filenames(slot.appid));
+        for record in &slot.previous_files {
+            let name = &record.filename;
+            let relative = Path::new("artwork").join(name);
+            if !absent.remove(name) || record.backup_path != relative {
+                return Err(CoreError::InvalidBackup(format!(
+                    "invalid artwork file {name}"
+                )));
+            }
+            let source = backup_dir.join(relative);
+            if !source.symlink_metadata()?.is_file() {
+                return Err(CoreError::InvalidBackup(format!(
+                    "invalid artwork backup {name}"
+                )));
+            }
+            let bytes = fs::read(source)?;
+            if bytes.len() as u64 != record.size_bytes || digest(&bytes) != record.sha1_hex {
+                return Err(CoreError::InvalidBackup(format!(
+                    "{name} size or SHA-1 mismatch"
+                )));
+            }
+            let target = grid.join(name);
+            grid_file_exists(&target)?;
+            verified.push((target, bytes));
+        }
+        for name in absent {
+            let target = grid.join(name);
+            if grid_file_exists(&target)? {
+                removals.push(target);
+            }
+        }
+    }
+    Ok(())
 }

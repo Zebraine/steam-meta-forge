@@ -1,4 +1,7 @@
+mod bundle;
+
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     io,
     ops::{Deref, DerefMut},
@@ -7,7 +10,10 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{CoreError, PatchSet, ShortcutSettings, ThemeSettings, UiLanguage, atomic_write};
+use crate::{
+    ArtworkPatch, ArtworkSlot, CoreError, ManagedArtworkStore, PatchSet, ShortcutSettings,
+    ThemeSettings, UiLanguage, atomic_write,
+};
 
 const CONFIG_SCHEMA_VERSION: u32 = 1;
 const DEFAULT_ID: &str = "default";
@@ -18,6 +24,8 @@ pub struct AppConfigState {
     pub schema_version: u32,
     pub active_profile: String,
     pub steam_root_override: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steam_account_id: Option<String>,
     pub preferred_languages: Vec<String>,
     pub ui_language: UiLanguage,
     // Keep the string-heavy settings out of line for callers that embed the
@@ -54,6 +62,7 @@ impl Default for AppConfigState {
             schema_version: CONFIG_SCHEMA_VERSION,
             active_profile: DEFAULT_ID.to_owned(),
             steam_root_override: None,
+            steam_account_id: None,
             preferred_languages: ui_language.default_steam_languages(),
             ui_language,
             interface: Box::default(),
@@ -69,6 +78,15 @@ impl AppConfigState {
             });
         }
         validate_profile_id(&self.active_profile)?;
+        if self
+            .steam_account_id
+            .as_deref()
+            .is_some_and(|id| !crate::steam_users::valid_account_id(id))
+        {
+            return Err(CoreError::InvalidSetting(
+                "steam_account_id must be a nonzero numeric account ID".into(),
+            ));
+        }
         for (index, language) in self.preferred_languages.iter().enumerate() {
             if language.trim().is_empty() || language.contains('\0') {
                 return Err(CoreError::InvalidSetting(format!(
@@ -123,6 +141,70 @@ impl ProfileStore {
 
     pub fn profiles_dir(&self) -> PathBuf {
         self.root.join("profiles")
+    }
+
+    pub fn artwork_store(&self) -> ManagedArtworkStore {
+        ManagedArtworkStore::new(&self.root)
+    }
+
+    // Keep ingestion and publication under one lock so another save cannot
+    // collect a new image before its profile references it.
+    pub fn set_artwork_from_file(
+        &self,
+        id: &str,
+        appid: u32,
+        slot: ArtworkSlot,
+        source: &Path,
+    ) -> Result<ArtworkPatch, CoreError> {
+        self.edit_artwork(id, |patches| {
+            let patch = self.artwork_store().ingest_file(source)?;
+            patches.set_artwork(appid, slot, patch.clone());
+            Ok(patch)
+        })
+    }
+
+    pub fn clear_artwork(&self, id: &str, appid: u32, slot: ArtworkSlot) -> Result<(), CoreError> {
+        self.edit_artwork(id, |patches| {
+            patches.set_artwork(appid, slot, ArtworkPatch::Clear);
+            Ok(())
+        })
+    }
+
+    pub fn revert_artwork(&self, id: &str, appid: u32, slot: ArtworkSlot) -> Result<(), CoreError> {
+        self.edit_artwork(id, |patches| {
+            patches.revert_artwork(appid, slot);
+            Ok(())
+        })
+    }
+
+    fn edit_artwork<T>(
+        &self,
+        id: &str,
+        edit: impl FnOnce(&mut PatchSet) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        let _lock = self.lock()?;
+        let mut patches = self.load_profile(id)?;
+        let value = edit(&mut patches)?;
+        let result = self.write_profile(id, &patches, true);
+        self.gc_artwork()?;
+        result?;
+        Ok(value)
+    }
+
+    // Call only under .profiles.lock. Do not collect anything unless all
+    // profiles (including disabled patches) could be read successfully.
+    fn gc_artwork(&self) -> Result<(), CoreError> {
+        if !self.root.join("artwork").try_exists()? {
+            return Ok(());
+        }
+        let mut keep = BTreeSet::new();
+        for id in self.profile_ids()? {
+            keep.extend(
+                PatchSet::load_from_file(&self.profile_path(&id)?)?.referenced_artwork_assets(),
+            );
+        }
+        self.artwork_store().gc_unreferenced(&keep)?;
+        Ok(())
     }
 
     pub fn profile_path(&self, id: &str) -> Result<PathBuf, CoreError> {
@@ -280,7 +362,8 @@ impl ProfileStore {
 
     pub fn save_profile(&self, id: &str, patches: &PatchSet) -> Result<(), CoreError> {
         let _lock = self.lock()?;
-        self.write_profile(id, patches, true)
+        self.write_profile(id, patches, true)?;
+        self.gc_artwork()
     }
 
     // Called under the store lock. A broken link also counts as an occupied name.
@@ -370,11 +453,12 @@ impl ProfileStore {
             )));
         }
         fs::remove_file(path)?;
-        Ok(())
+        self.gc_artwork()
     }
 
     pub fn export_profile(&self, id: &str, dest: &Path) -> Result<(), CoreError> {
-        self.load_profile(id)?.save_to_file(dest)
+        let _lock = self.lock()?;
+        bundle::export(dest, &self.load_profile(id)?, &self.artwork_store())
     }
 
     pub fn import_profile(
@@ -384,9 +468,21 @@ impl ProfileStore {
         overwrite: bool,
     ) -> Result<PatchSet, CoreError> {
         validate_profile_id(id)?;
-        let patches = PatchSet::load_from_file(src)?;
+        let bundle::Import { patches, images } = bundle::read(src)?;
         let _lock = self.lock()?;
-        self.write_profile(id, &patches, overwrite)?;
+        let store = self.artwork_store();
+        let result = (|| {
+            for (hash, format) in patches.referenced_artwork_assets() {
+                if let Some(bytes) = images.get(&(hash.clone(), format)) {
+                    store.write_verified(&hash, format, bytes)?;
+                } else {
+                    store.verify_asset(&hash, format)?;
+                }
+            }
+            self.write_profile(id, &patches, overwrite)
+        })();
+        self.gc_artwork()?;
+        result?;
         Ok(patches)
     }
 }

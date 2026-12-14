@@ -1,3 +1,4 @@
+mod artwork;
 mod library;
 mod monolithic;
 mod profiles;

@@ -1,5 +1,6 @@
 mod app_paths;
 pub mod apply;
+pub mod artwork;
 pub mod assets;
 pub mod backup;
 pub mod catalog;
@@ -12,14 +13,20 @@ pub mod process;
 pub mod profile;
 pub mod settings;
 pub mod steam_path;
+pub mod steam_users;
 pub mod text_vdf;
 pub mod workspace;
 
 pub use app_paths::{default_backups_dir, default_config_dir};
 pub use apply::{ApplyOptions, ApplyReport, apply_patches, apply_patches_store, atomic_write};
+pub use artwork::{
+    ArtworkFormat, ArtworkPatch, ArtworkPlannedChange, ArtworkPreview, ArtworkSlot,
+    CustomGridArtwork, ManagedArtworkStore, plan_artwork_apply,
+};
 pub use assets::{AppArtwork, resolve_app_artwork, resolve_app_icon};
 pub use backup::{
-    BackupManifest, BackupMonolithicRecord, BackupShardRecord, RestoreReport, create_backup,
+    BackupArtworkRecord, BackupArtworkSlotRecord, BackupGridFileRecord, BackupManifest,
+    BackupMonolithicRecord, BackupShardRecord, RestoreReport, create_backup,
     create_monolithic_backup, list_backups, restore_backup, restore_backup_to_store,
 };
 pub use catalog::{AppCatalog, AppCatalogEntry, CatalogFilter, CatalogSort, PatchState};
@@ -48,6 +55,7 @@ pub use steam_path::{
     SteamInstallKind, SteamInstallation, discover_steam_installations, resolve_appinfo_dir,
     resolve_steam_installation,
 };
+pub use steam_users::{SteamAccount, discover_steam_accounts, resolve_steam_account};
 pub use text_vdf::{TextVdfNode, parse_text_vdf};
 pub use workspace::{AppDetail, SmfWorkspace};
 

@@ -47,7 +47,7 @@ fn fixture(magic: u32) -> Vec<u8> {
     bytes
 }
 
-fn workspace(magic: u32) -> (TempDir, SmfWorkspace) {
+pub(super) fn workspace(magic: u32) -> (TempDir, SmfWorkspace) {
     let temp = tempdir().unwrap();
     let root = temp.path().join("Steam");
     let cache = root.join("appcache");

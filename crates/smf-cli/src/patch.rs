@@ -80,7 +80,7 @@ pub fn run(ctx: &Context<'_>, command: PatchCommand, out: Output<'_>) -> Result<
         Some(patch) => writeln!(
             w,
             "Saved patch for app {appid} ({} operations).",
-            patch.ops.len()
+            patch.patch_count()
         ),
         None => writeln!(w, "Dropped patch for app {appid}."),
     })
@@ -107,7 +107,7 @@ fn list(patches: &PatchSet, out: Output<'_>) -> Result<(), CliError> {
         .map(|patch| PatchSummary {
             appid: patch.appid,
             enabled: patch.enabled,
-            ops: patch.ops.len(),
+            ops: patch.patch_count(),
             note: patch.note.as_deref(),
         })
         .collect();
@@ -197,13 +197,7 @@ fn set_meta(patches: &mut PatchSet, appid: u32, fields: MetaFields) {
         }
     }
     if let Some(note) = fields.note {
-        let patch = patches.apps.entry(appid).or_insert_with(|| AppPatch {
-            appid,
-            enabled: true,
-            note: None,
-            ops: Vec::new(),
-        });
-        patch.note = Some(note);
+        patches.app_mut(appid).note = Some(note);
     }
 }
 

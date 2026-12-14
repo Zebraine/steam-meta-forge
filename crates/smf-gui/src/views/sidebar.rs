@@ -226,7 +226,7 @@ impl LibraryBrowser {
             placeholder()
         };
         let marker = match entry.patch_state {
-            PatchState::Enabled => Some(dot(p.enabled)),
+            PatchState::Enabled | PatchState::Pending => Some(dot(p.enabled)),
             PatchState::Disabled => Some(dot(p.warning)),
             PatchState::None => None,
         };

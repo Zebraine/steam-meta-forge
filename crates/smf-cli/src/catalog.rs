@@ -2,13 +2,14 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use smf_core::{
-    AppArtwork, AppCatalog, AppInfoStore, AppInfoVersion, AppMetadataView, CatalogFilter,
-    CatalogSort, CoreError, PatchState, SteamInstallKind, SteamInstallation, SteamLibraryIndex,
-    detect_running_steam_pids, extract_metadata, list_backups, resolve_app_artwork,
+    AppArtwork, AppCatalog, AppInfoStore, AppInfoVersion, AppMetadataView, ArtworkPatch,
+    ArtworkPreview, ArtworkSlot, CatalogFilter, CatalogSort, CoreError, PatchState, SteamAccount,
+    SteamInstallKind, SteamInstallation, SteamLibraryIndex, detect_running_steam_pids,
+    discover_steam_accounts, extract_metadata, list_backups, resolve_steam_account,
 };
 
 use crate::{
-    CliError,
+    CliError, artwork,
     cli::{ListArgs, ListSort},
     output::{self, Output},
     paths::{Context, PatchSource, load_app},
@@ -47,6 +48,8 @@ struct DoctorReport<'a> {
     library_count: usize,
     installed_app_count: usize,
     steam_pids: Vec<u32>,
+    steam_accounts: Vec<SteamAccount>,
+    steam_account_id: Option<String>,
     #[serde(flatten)]
     mode: PatchMode<'a>,
     patches_path: PathBuf,
@@ -82,7 +85,14 @@ pub fn doctor(ctx: &Context<'_>, out: Output<'_>) -> Result<(), CliError> {
     let store = AppInfoStore::open(&installation.appinfo_path)?;
     let library = load_library(&installation)?;
     let backups_dir = ctx.paths.backups_dir()?;
+    let steam_accounts = discover_steam_accounts(&installation.root)?;
+    let steam_account_id = ctx
+        .preferred_account_id()
+        .map(str::to_owned)
+        .or_else(|| steam_accounts.first().map(|a| a.account_id.clone()));
     let report = DoctorReport {
+        steam_accounts,
+        steam_account_id,
         steam_root: installation.root,
         kind: installation.kind,
         appinfo_dir: installation.appinfo_dir,
@@ -126,6 +136,21 @@ pub fn doctor(ctx: &Context<'_>, out: Output<'_>) -> Result<(), CliError> {
             report.library_count, report.installed_app_count
         )?;
         writeln!(w, "Steam PIDs: {:?}", report.steam_pids)?;
+        writeln!(
+            w,
+            "Selected Steam account: {}",
+            report.steam_account_id.as_deref().unwrap_or("none")
+        )?;
+        for account in &report.steam_accounts {
+            writeln!(
+                w,
+                "  {}  {}  {}  {}",
+                account.account_id,
+                account.account_name.as_deref().unwrap_or("-"),
+                account.persona_name.as_deref().unwrap_or("-"),
+                account.grid_dir.display()
+            )?;
+        }
         match report.mode {
             PatchMode::Standalone => writeln!(w, "Mode: standalone patch file")?,
             PatchMode::Profile {
@@ -185,13 +210,17 @@ pub fn list(ctx: &Context<'_>, args: ListArgs, out: Output<'_>) -> Result<(), Cl
     let installation = ctx.installation()?;
     let store = AppInfoStore::open(&installation.appinfo_path)?;
     let library = load_library(&installation)?;
-    let catalog = AppCatalog::load_store(
+    let mut catalog = AppCatalog::load_store(
         &store,
         &patches,
         Some(&library),
         out.json.then_some(installation.librarycache_dir.as_path()),
         &ctx.languages(),
     )?;
+    if patches.has_enabled_artwork() {
+        let account = resolve_steam_account(&installation.root, ctx.preferred_account_id())?;
+        catalog.set_grid_dir(account.map(|a| a.grid_dir), &patches);
+    }
     let filter = CatalogFilter {
         query: args.query,
         app_type: args.app_type,
@@ -221,6 +250,7 @@ pub fn list(ctx: &Context<'_>, args: ListArgs, out: Output<'_>) -> Result<(), Cl
             has_patch: entry.patch_state != PatchState::None,
             patch_state: match entry.patch_state {
                 PatchState::Enabled => "enabled",
+                PatchState::Pending => "pending",
                 PatchState::Disabled => "disabled",
                 PatchState::None => "-",
             },
@@ -256,7 +286,9 @@ struct Inspection<'a> {
     installed: bool,
     install_folder: Option<&'a Path>,
     size_on_disk: Option<u64>,
-    artwork: AppArtwork,
+    #[serde(flatten)]
+    preview: ArtworkPreview,
+    artwork_overrides: Option<&'a std::collections::BTreeMap<ArtworkSlot, ArtworkPatch>>,
 }
 
 pub fn inspect(
@@ -285,12 +317,8 @@ pub fn inspect(
         installed: folder.is_some(),
         install_folder: folder.map(|f| f.path.as_path()),
         size_on_disk: folder.and_then(|f| f.apps.get(&appid).copied()),
-        artwork: resolve_app_artwork(
-            &installation.librarycache_dir,
-            appid,
-            &vdf,
-            &ctx.languages(),
-        ),
+        preview: artwork::preview(ctx, &installation, appid, &vdf, patch)?,
+        artwork_overrides: patch.map(|p| &p.artwork),
     };
     out.show(&view, |w| {
         let status = match view.patch_enabled {
@@ -342,21 +370,29 @@ pub fn inspect(
                 writeln!(w, "  {language}: {name}")?;
             }
         }
-        if view.artwork == AppArtwork::default() {
+        if view.preview.artwork == AppArtwork::default() {
             writeln!(w, "Artwork: none")?;
         } else {
             writeln!(w, "Artwork:")?;
             for (key, path) in [
-                ("icon", &view.artwork.icon),
-                ("header", &view.artwork.header),
-                ("hero", &view.artwork.hero),
-                ("logo", &view.artwork.logo),
-                ("capsule", &view.artwork.capsule),
+                ("icon", &view.preview.artwork.icon),
+                ("header", &view.preview.artwork.header),
+                ("hero", &view.preview.artwork.hero),
+                ("logo", &view.preview.artwork.logo),
+                ("capsule", &view.preview.artwork.capsule),
             ] {
                 if let Some(path) = path {
                     writeln!(w, "  {key}: {}", path.display())?;
                 }
             }
+        }
+        if let Some(account) = &view.preview.active_account {
+            writeln!(w, "Steam account: {}", account.account_id)?;
+        }
+        if patch.is_some_and(|p| !p.artwork.is_empty())
+            || view.preview.custom_grid != Default::default()
+        {
+            artwork::print_slots(w, &artwork::slots(&view.preview, patch))?;
         }
         output::launch_entries(w, &app.launch_entries)
     })

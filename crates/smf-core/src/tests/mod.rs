@@ -1,4 +1,6 @@
+mod artwork;
 mod assets;
+mod bundles;
 mod catalog;
 mod metadata;
 mod monolithic;
@@ -7,6 +9,7 @@ mod persistence;
 mod planning;
 mod profile;
 mod settings;
+mod steam_users;
 mod workspace;
 
 use std::fs;

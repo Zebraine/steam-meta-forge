@@ -17,6 +17,7 @@ const LAUNCHABLE_TYPES: &[&str] = &["game", "application", "tool", "demo", "beta
 pub enum PatchState {
     None,
     Enabled,
+    Pending,
     Disabled,
 }
 
@@ -84,6 +85,7 @@ pub struct AppCatalog {
     // AppID order is invariant. Sorting a filtered view never changes this vector.
     entries: Vec<AppCatalogEntry>,
     launchable_count: usize,
+    grid_dir: Option<PathBuf>,
 }
 
 impl AppCatalog {
@@ -166,6 +168,7 @@ impl AppCatalog {
         let mut catalog = Self {
             entries,
             launchable_count,
+            grid_dir: None,
         };
         catalog.refresh_patch_states(patches);
         Ok(catalog)
@@ -220,6 +223,11 @@ impl AppCatalog {
         entries
     }
 
+    pub fn set_grid_dir(&mut self, grid_dir: Option<PathBuf>, patches: &PatchSet) {
+        self.grid_dir = grid_dir;
+        self.refresh_patch_states(patches);
+    }
+
     pub fn refresh_patch_states(&mut self, patches: &PatchSet) {
         // Merge the two ordered sequences once, including patches for absent apps.
         let mut pending = patches.apps.iter().peekable();
@@ -227,12 +235,21 @@ impl AppCatalog {
             while pending.next_if(|&(&id, _)| id < entry.appid).is_some() {}
             let (state, count) = match pending.next_if(|&(&id, _)| id == entry.appid) {
                 Some((_, patch)) => (
-                    if patch.enabled {
-                        PatchState::Enabled
-                    } else {
+                    if !patch.enabled {
                         PatchState::Disabled
+                    } else if patch.artwork.iter().any(|(&slot, artwork)| {
+                        self.grid_dir.as_deref().is_none_or(|grid| {
+                            !matches!(
+                                crate::artwork::slot_change(grid, patch.appid, slot, artwork),
+                                Ok(None)
+                            )
+                        })
+                    }) {
+                        PatchState::Pending
+                    } else {
+                        PatchState::Enabled
                     },
-                    patch.ops.len(),
+                    patch.patch_count(),
                 ),
                 None => (PatchState::None, 0),
             };

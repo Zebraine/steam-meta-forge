@@ -1,9 +1,16 @@
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
 
 use serde::{Deserialize, Serialize};
 use smf_vdf::{VdfMap, VdfValue};
 
-use crate::{CoreError, LaunchEntry, apply_association_role, apply_launch_entries, atomic_write};
+use crate::{
+    ArtworkFormat, ArtworkPatch, ArtworkSlot, CoreError, LaunchEntry, apply_association_role,
+    apply_launch_entries, atomic_write,
+};
 
 pub const PATCH_SCHEMA_VERSION: u32 = 1;
 
@@ -106,6 +113,14 @@ pub struct AppPatch {
     pub enabled: bool,
     pub note: Option<String>,
     pub ops: Vec<PatchOp>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub artwork: BTreeMap<ArtworkSlot, ArtworkPatch>,
+}
+
+impl AppPatch {
+    pub fn patch_count(&self) -> usize {
+        self.ops.len() + self.artwork.len()
+    }
 }
 
 fn enabled_by_default() -> bool {
@@ -141,13 +156,59 @@ impl PatchSet {
         }
     }
 
-    fn app_mut(&mut self, appid: u32) -> &mut AppPatch {
+    pub fn app_mut(&mut self, appid: u32) -> &mut AppPatch {
         self.apps.entry(appid).or_insert_with(|| AppPatch {
             appid,
             enabled: true,
             note: None,
             ops: Vec::new(),
+            artwork: BTreeMap::new(),
         })
+    }
+
+    pub fn set_artwork(&mut self, appid: u32, slot: ArtworkSlot, patch: ArtworkPatch) {
+        self.app_mut(appid).artwork.insert(slot, patch);
+    }
+
+    pub fn revert_artwork(&mut self, appid: u32, slot: ArtworkSlot) {
+        if let Some(app) = self.apps.get_mut(&appid) {
+            app.artwork.remove(&slot);
+            if app.patch_count() == 0 && app.note.is_none() {
+                self.remove_app(appid);
+            }
+        }
+    }
+
+    pub fn referenced_artwork_assets(&self) -> BTreeSet<(String, ArtworkFormat)> {
+        self.apps
+            .values()
+            .flat_map(|app| app.artwork.values())
+            .filter_map(|patch| match patch {
+                ArtworkPatch::Set { sha256, format, .. } => Some((sha256.clone(), *format)),
+                ArtworkPatch::Clear => None,
+            })
+            .collect()
+    }
+
+    pub fn has_enabled_artwork(&self) -> bool {
+        self.apps
+            .values()
+            .any(|app| app.enabled && !app.artwork.is_empty())
+    }
+
+    pub(crate) fn metadata_patches(&self) -> impl Iterator<Item = &AppPatch> {
+        // Preserve classification of legacy note-only entries. Pure artwork
+        // overrides do not depend on the app being present in appinfo.
+        self.apps
+            .values()
+            .filter(|p| p.enabled && (!p.ops.is_empty() || p.artwork.is_empty()))
+    }
+
+    pub(crate) fn require_vdf_only(&self) -> Result<(), CoreError> {
+        if self.has_enabled_artwork() {
+            return Err(CoreError::InvalidSetting("managed artwork requires a profile and Steam account. Use SmfWorkspace to plan or apply it".into()));
+        }
+        Ok(())
     }
 
     pub fn upsert_app_op(&mut self, appid: u32, op: PatchOp) {
@@ -188,7 +249,7 @@ impl PatchSet {
                     PatchOp::Set { path: key, .. } | PatchOp::Remove { path: key } if key == path
                 )
             });
-            if before != 0 && app.ops.is_empty() && app.enabled && app.note.is_none() {
+            if before != 0 && app.patch_count() == 0 && app.enabled && app.note.is_none() {
                 self.remove_app(appid);
             }
         }
@@ -242,13 +303,16 @@ impl PatchSet {
         self.apps.remove(&appid)
     }
 
-    pub(crate) fn validate(&self) -> Result<(), CoreError> {
+    pub fn validate(&self) -> Result<(), CoreError> {
         if self.schema_version != PATCH_SCHEMA_VERSION {
             return Err(CoreError::UnsupportedPatchSchema {
                 version: self.schema_version,
             });
         }
         for (&key, patch) in &self.apps {
+            for artwork in patch.artwork.values() {
+                artwork.validate()?;
+            }
             if key != patch.appid {
                 return Err(CoreError::InvalidPatch(format!(
                     "app key {key} does not match appid {}",
@@ -260,17 +324,20 @@ impl PatchSet {
     }
 
     pub fn load_from_file(path: &Path) -> Result<Self, CoreError> {
+        Self::from_json(&fs::read(path)?)
+    }
+
+    pub(crate) fn from_json(bytes: &[u8]) -> Result<Self, CoreError> {
         // A future schema may also change the representation of operations.
         #[derive(Deserialize)]
         struct Header {
             schema_version: Option<u32>,
         }
-        let bytes = fs::read(path)?;
-        let header: Header = serde_json::from_slice(&bytes)?;
+        let header: Header = serde_json::from_slice(bytes)?;
         if let Some(version) = header.schema_version.filter(|&v| v != PATCH_SCHEMA_VERSION) {
             return Err(CoreError::UnsupportedPatchSchema { version });
         }
-        let patches: Self = serde_json::from_slice(&bytes)?;
+        let patches: Self = serde_json::from_slice(bytes)?;
         patches.validate()?;
         Ok(patches)
     }

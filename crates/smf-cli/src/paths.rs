@@ -5,8 +5,9 @@ use std::{
 
 use clap::Args;
 use smf_core::{
-    AppConfigState, AppInfoStore, AppPatch, CoreError, PatchSet, ProfileStore, SteamInstallation,
-    VdfMap, apply_app_patch, default_backups_dir, default_config_dir, resolve_steam_installation,
+    AppConfigState, AppInfoStore, AppPatch, CoreError, PatchSet, ProfileStore, SmfWorkspace,
+    SteamInstallation, VdfMap, apply_app_patch, default_backups_dir, default_config_dir,
+    resolve_steam_installation,
 };
 
 use crate::CliError;
@@ -100,6 +101,26 @@ impl Paths {
 }
 
 impl Context<'_> {
+    pub fn preferred_account_id(&self) -> Option<&str> {
+        match &self.source {
+            PatchSource::Profile { state, .. } => state.steam_account_id.as_deref(),
+            PatchSource::File(_) => None,
+        }
+    }
+
+    pub fn artwork_workspace(&self) -> Result<SmfWorkspace, CliError> {
+        let PatchSource::Profile { store, .. } = &self.source else {
+            return Err(CliError::Invalid(
+                "managed artwork cannot use standalone --patches".into(),
+            ));
+        };
+        Ok(SmfWorkspace::open(
+            self.installation()?,
+            store.config_root(),
+            self.paths.backups_dir()?,
+        )?)
+    }
+
     pub fn patches(&self) -> Result<PatchSet, CliError> {
         match &self.source {
             PatchSource::Profile { store, id, .. } => Ok(store.load_profile(id)?),

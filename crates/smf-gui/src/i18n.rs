@@ -68,7 +68,13 @@ impl Strings {
             CoreError::AppInfoVersionMismatch { expected, found } => {
                 format!("AppInfo 格式不匹配，需要 {expected:?}，实际为 {found:?}")
             }
-            CoreError::Io(_) | CoreError::Json(_) | CoreError::Vdf(_) => error.to_string(),
+            CoreError::Io(_)
+            | CoreError::Json(_)
+            | CoreError::Vdf(_)
+            | CoreError::SteamAccountNotFound(_)
+            | CoreError::InvalidArtwork(_)
+            | CoreError::Image(_)
+            | CoreError::Zip(_) => error.to_string(),
         }
     }
 

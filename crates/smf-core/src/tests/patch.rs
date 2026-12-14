@@ -210,6 +210,7 @@ fn editing_replaces_per_path_and_disabled_apps_are_ignored() {
 fn ordered_ops_compare_final_state_and_fail_without_partial_edits() {
     let mut vdf = VdfMap::new();
     let mut patch = AppPatch {
+        artwork: Default::default(),
         appid: 1,
         enabled: true,
         note: None,

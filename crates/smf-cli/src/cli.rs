@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum, builder::NonEmptyStringValueParser};
+use smf_core::ArtworkSlot;
 
 use crate::paths::Paths;
 
@@ -39,6 +40,12 @@ pub enum Command {
     /// Manage patch profiles in the configuration directory.
     #[command(subcommand)]
     Profile(ProfileCommand),
+    /// Manage custom Steam library artwork in a profile.
+    #[command(subcommand)]
+    Artwork(ArtworkCommand),
+    /// Configure the Steam account used for custom artwork.
+    #[command(subcommand)]
+    Config(ConfigCommand),
     /// Edit patches without writing the Steam cache.
     #[command(subcommand)]
     Patch(PatchCommand),
@@ -113,9 +120,9 @@ pub enum ProfileCommand {
     },
     /// Delete an inactive profile.
     Delete { id: String },
-    /// Write a profile to a standalone patch file.
+    /// Export JSON or a self-contained .smf.zip bundle including managed artwork.
     Export { id: String, dest: PathBuf },
-    /// Load a profile from a standalone patch file.
+    /// Import a JSON profile or ZIP bundle.
     Import {
         src: PathBuf,
         id: String,
@@ -139,6 +146,34 @@ pub struct ApplyArgs {
     /// Rebuild string tables in changed files.
     #[arg(long)]
     pub compact: bool,
+}
+
+#[derive(Subcommand)]
+pub enum ArtworkCommand {
+    /// Show current and effective artwork for all four slots.
+    List { appid: u32 },
+    /// Copy a capsule, hero, logo or header image into the managed store.
+    Set {
+        appid: u32,
+        slot: ArtworkSlot,
+        image_path: PathBuf,
+    },
+    /// Remove both custom grid files for this slot on the next apply.
+    Clear { appid: u32, slot: ArtworkSlot },
+    /// Discard this profile's artwork override without modifying Steam.
+    Revert { appid: u32, slot: ArtworkSlot },
+}
+
+#[derive(Subcommand)]
+pub enum ConfigCommand {
+    /// Select an account or return to automatic selection.
+    #[command(group(clap::ArgGroup::new("selection").required(true).args(["steam_account", "clear_steam_account"])))]
+    Set {
+        #[arg(long, value_name = "ID")]
+        steam_account: Option<String>,
+        #[arg(long)]
+        clear_steam_account: bool,
+    },
 }
 
 #[derive(Subcommand)]

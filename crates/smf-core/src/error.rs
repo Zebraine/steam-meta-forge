@@ -29,6 +29,14 @@ pub enum CoreError {
     BackupNotFound(PathBuf),
     #[error("Steam appinfo cache not found")]
     SteamNotFound,
+    #[error("Steam account not found: {0}")]
+    SteamAccountNotFound(String),
+    #[error("invalid artwork: {0}")]
+    InvalidArtwork(String),
+    #[error("invalid artwork image: {0}")]
+    Image(#[from] image::ImageError),
+    #[error("profile bundle: {0}")]
+    Zip(#[from] zip::result::ZipError),
     #[error("invalid text VDF: {0}")]
     InvalidTextVdf(String),
     #[error("invalid profile ID: {0:?}")]

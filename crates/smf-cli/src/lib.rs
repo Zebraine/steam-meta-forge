@@ -6,6 +6,7 @@ use std::{
 use smf_core::CoreError;
 use thiserror::Error;
 
+mod artwork;
 mod catalog;
 mod changes;
 mod cli;
@@ -66,6 +67,8 @@ fn run_to(args: Cli, writer: &mut dyn Write) -> Result<(), CliError> {
             raw,
         } => catalog::inspect(&paths.resolve()?, appid, with_patch, raw, out),
         Command::Profile(command) => profile::run(&paths.profile_store()?, command, out),
+        Command::Artwork(command) => artwork::run(&paths.resolve()?, command, out),
+        Command::Config(command) => artwork::config(&paths.profile_store()?, command, out),
         Command::Patch(command) => patch::run(&paths.resolve()?, command, out),
         Command::Diff => changes::diff(&paths.resolve()?, out),
         Command::Apply(options) => changes::apply(&paths.resolve()?, options, out),
