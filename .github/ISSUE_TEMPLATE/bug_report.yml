@@ -1,0 +1,74 @@
+name: Bug Report
+description: Report a bug in smf-vdf, smf-core, smf-cli, or smf-gui
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Do not upload real Steam `.vdf` files or personal cache dumps.**
+        Remove private paths and credentials from logs, screenshots, and examples.
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - smf-vdf
+        - smf-core
+        - smf-cli
+        - smf-gui
+        - Multiple / Other
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Linux (Native)
+        - Linux (Flatpak / Snap)
+        - macOS
+        - Windows
+    validations:
+      required: true
+  - type: dropdown
+    id: appinfo-format
+    attributes:
+      label: Steam AppInfo Format
+      options:
+        - v42 (sharded appinfo_00..ff.vdf)
+        - v41 (monolithic appinfo.vdf)
+        - v40 (monolithic appinfo.vdf)
+        - Unknown / N/A
+    validations:
+      required: true
+  - type: textarea
+    id: actual-behavior
+    attributes:
+      label: What happened?
+      description: Describe what you observed and include any relevant error messages.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: List the commands or actions in order. Use synthetic data for examples.
+    validations:
+      required: true
+  - type: textarea
+    id: expected-behavior
+    attributes:
+      label: Expected behavior
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment & `smf doctor` output
+      description: Include your version and replace personal paths with placeholders before pasting output.
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Safety confirmation
+      options:
+        - label: I have not attached real Steam `.vdf` files or personal cache dumps.
+          required: true

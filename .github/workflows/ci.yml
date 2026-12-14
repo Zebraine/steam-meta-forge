@@ -1,0 +1,73 @@
+name: CI
+
+"on":
+  push:
+    branches: ["**"]
+  pull_request: {}
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  fmt-and-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Check repository hygiene
+        shell: bash
+        run: |
+          tracked_vdf=$(git ls-files '*.vdf')
+          if [[ -n "$tracked_vdf" ]]; then
+            echo "::error::Remove tracked .vdf files."
+            exit 1
+          fi
+          tracked_docs=$(git ls-files '.local-docs/*')
+          if [[ -n "$tracked_docs" ]]; then
+            echo "::error::Remove tracked files under .local-docs/."
+            exit 1
+          fi
+          if [[ ! -f LICENSE ]]; then
+            echo "::error::LICENSE is missing from the repository root."
+            exit 1
+          fi
+
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux GPUI build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config cmake libfontconfig1-dev libfreetype-dev libvulkan-dev \
+            libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run workspace tests
+        run: cargo test --workspace
+      - name: Build CLI and GUI
+        run: cargo build --bin smf --bin smf-gui
