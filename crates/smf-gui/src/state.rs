@@ -67,6 +67,7 @@ impl Default for GuiState {
             library: None,
             discovered_installations: Vec::new(),
             filter: CatalogFilter {
+                launchable_only: true,
                 sort_by: CatalogSort::NameAsc,
                 ..Default::default()
             },
@@ -156,7 +157,20 @@ impl GuiState {
     }
 
     pub fn set_library(&mut self, snapshot: LibrarySnapshot) {
-        self.app_types = snapshot.catalog.distinct_app_types();
+        if self.installation() != Some(&snapshot.workspace.installation) {
+            self.selected_appid = None;
+        }
+        self.library = Some(snapshot);
+        self.refresh_app_types();
+        self.finish_loading();
+    }
+
+    fn refresh_app_types(&mut self) {
+        self.app_types = self.library.as_ref().map_or_else(Vec::new, |library| {
+            library
+                .catalog
+                .distinct_app_types_for(self.filter.launchable_only)
+        });
         if self
             .filter
             .app_type
@@ -165,11 +179,6 @@ impl GuiState {
         {
             self.filter.app_type = None;
         }
-        if self.installation() != Some(&snapshot.workspace.installation) {
-            self.selected_appid = None;
-        }
-        self.library = Some(snapshot);
-        self.finish_loading();
     }
 
     pub fn set_profiles(&mut self, profiles: Profiles) {
@@ -198,6 +207,26 @@ impl GuiState {
 
     pub fn distinct_app_types(&self) -> &[String] {
         &self.app_types
+    }
+
+    pub fn show_hidden(&self) -> bool {
+        !self.filter.launchable_only
+    }
+
+    pub fn visible_total_count(&self) -> usize {
+        self.library.as_ref().map_or(0, |library| {
+            if self.filter.launchable_only {
+                library.catalog.launchable_count()
+            } else {
+                library.catalog.entries().len()
+            }
+        })
+    }
+
+    pub fn hidden_count(&self) -> usize {
+        self.library
+            .as_ref()
+            .map_or(0, |l| l.catalog.hidden_count())
     }
 
     pub fn filtered_entries(&self) -> impl ExactSizeIterator<Item = &AppCatalogEntry> {
@@ -251,6 +280,12 @@ impl GuiState {
 
     pub fn toggle_modified_only(&mut self) {
         self.filter.modified_only = !self.filter.modified_only;
+        self.refilter(false);
+    }
+
+    pub fn toggle_show_hidden(&mut self) {
+        self.filter.launchable_only = !self.filter.launchable_only;
+        self.refresh_app_types();
         self.refilter(false);
     }
 

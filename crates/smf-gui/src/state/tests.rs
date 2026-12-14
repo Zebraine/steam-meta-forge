@@ -24,17 +24,30 @@ use crate::{
     workflow::apply_reviewed,
 };
 
-// Minimal one-entry v42 shards exercise the real core readers, including both checksums.
-fn write_app(root: &Path, id: u32, name: &str, kind: &str) {
-    let dir = root.join("appcache/appinfo");
-    fs::create_dir_all(&dir).unwrap();
+fn app_map(name: &str, kind: &str) -> VdfMap {
     let mut map = VdfMap::new();
     for (key, text) in [("name", name), ("type", kind)] {
         map.set_path(&["appinfo", "common", key], VdfValue::String(text.into()))
             .unwrap();
     }
+    map.set_path(
+        &["appinfo", "config", "launch", "0", "executable"],
+        VdfValue::String("original.sh".into()),
+    )
+    .unwrap();
+    map
+}
+
+fn write_app(root: &Path, id: u32, name: &str, kind: &str) {
+    write_app_map(root, id, &app_map(name, kind));
+}
+
+// Minimal one-entry v42 shards exercise the real core readers, including both checksums.
+fn write_app_map(root: &Path, id: u32, map: &VdfMap) {
+    let dir = root.join("appcache/appinfo");
+    fs::create_dir_all(&dir).unwrap();
     let mut keys = Vec::new();
-    let data = encode_binary(&map, KeyEncoding::StringTable, &mut keys).unwrap();
+    let data = encode_binary(map, KeyEncoding::StringTable, &mut keys).unwrap();
     let mut index = [id, 0, 20 + data.len() as u32, 0]
         .into_iter()
         .flat_map(u32::to_le_bytes)
@@ -151,6 +164,53 @@ fn loading_selects_installed_and_resolves_local_assets() {
         .unwrap()
         .unwrap();
     assert_eq!(install_status(&game, &EN), "Not Installed");
+}
+
+#[test]
+fn show_hidden_updates_counts_types_and_selection_and_clears_obsolete_filters() {
+    let (_temp, options) = fixture();
+    let root = options.appinfo.as_ref().unwrap();
+    write_app(root, 1, "Bonus", "DLC");
+    write_app(root, 2, "Settings", "Config");
+    let mut unnamed = app_map("", "Game");
+    unnamed.remove_path(&["appinfo", "common", "name"]);
+    write_app_map(root, 3, &unnamed);
+    let mut runtime = app_map("Runtime", "Tool");
+    runtime.remove_path(&["appinfo", "config", "launch"]);
+    write_app_map(root, 4, &runtime);
+
+    let mut state = loaded(options.clone());
+    assert!(!state.show_hidden());
+    assert_eq!(ids(&state), [286, 87, 142]);
+    assert_eq!(state.visible_total_count(), 3);
+    assert_eq!(state.hidden_count(), 4);
+    assert_eq!(state.distinct_app_types(), ["Game", "Tool"]);
+
+    state.set_sort(CatalogSort::AppIdAsc);
+    state.toggle_show_hidden();
+    assert!(state.show_hidden());
+    assert_eq!(ids(&state), [1, 2, 3, 4, 87, 142, 286]);
+    assert_eq!(
+        state.distinct_app_types(),
+        ["Config", "DLC", "Game", "Tool"]
+    );
+    state.set_app_type(Some("DLC".into()));
+    assert_eq!(ids(&state), [1]);
+    assert_eq!(state.visible_total_count(), 7);
+    assert_eq!(state.selected_appid, Some(1));
+
+    let snapshot = options
+        .load(None, &mut state.discovered_installations)
+        .unwrap();
+    state.set_library(snapshot);
+    assert_eq!(ids(&state), [1]);
+    state.toggle_show_hidden();
+    assert!(!state.show_hidden());
+    assert_eq!(state.filter.app_type, None);
+    assert_eq!(state.distinct_app_types(), ["Game", "Tool"]);
+    assert_eq!(ids(&state), [87, 142, 286]);
+    assert_eq!(state.visible_total_count(), 3);
+    assert_eq!(state.selected_appid, Some(87));
 }
 
 #[test]
@@ -357,12 +417,7 @@ fn monolithic_round_trip(magic: u32, label: &str) {
     let cache = root.join("appcache");
     fs::create_dir_all(&cache).unwrap();
     let path = cache.join("appinfo.vdf");
-    let mut map = VdfMap::new();
-    map.set_path(
-        &["appinfo", "common", "name"],
-        VdfValue::String("Original".into()),
-    )
-    .unwrap();
+    let map = app_map("Original", "Game");
     let mut keys = Vec::new();
     let mut bytes = magic.to_le_bytes().to_vec();
     bytes.extend(1u32.to_le_bytes());
@@ -519,7 +574,13 @@ fn profile_edits_preview_apply_and_restore_the_exact_original_shard() {
         Some(&VdfValue::Float32(3.5))
     );
     assert_eq!(detail.metadata.name.as_deref(), Some("zulu"));
-    assert!(detail.raw_vdf.get_path(&["appinfo", "config"]).is_none());
+    assert_eq!(
+        detail
+            .raw_vdf
+            .get_path(&["appinfo", "config", "launch", "0", "executable"])
+            .and_then(VdfValue::as_str),
+        Some("original.sh")
+    );
     let saved = ws.profiles.load_active_profile().unwrap();
     assert_eq!(saved, *state.library.as_ref().unwrap().profiles.patches);
     let plan = ws.plan_apply(&saved).unwrap();

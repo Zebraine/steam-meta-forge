@@ -1,6 +1,6 @@
 use std::fs;
 
-use smf_vdf::Shard;
+use smf_vdf::{Shard, VdfMap, VdfValue, shard_index_for_app};
 use tempfile::{TempDir, tempdir};
 
 use super::{NAME, fixture, text};
@@ -200,6 +200,123 @@ fn filters_match_each_search_field_and_compose_with_stable_sorts() {
             }),
             expected
         );
+    }
+}
+
+fn launch_catalog(apps: Vec<VdfMap>) -> AppCatalog {
+    let temp = tempdir().unwrap();
+    let store = V42Store::open(temp.path()).unwrap();
+    let ids: Vec<_> = (1..)
+        .filter(|&id| shard_index_for_app(id) == 0)
+        .take(apps.len())
+        .collect();
+    let mut shard = Shard::from_bytes(&fixture(0, &ids)).unwrap();
+    for (id, app) in ids.into_iter().zip(apps) {
+        shard.set_app_vdf(id, app).unwrap();
+    }
+    fs::write(store.shard_path(0), shard.to_bytes().unwrap()).unwrap();
+    AppCatalog::load(&store, &PatchSet::default(), None, None, &["english"]).unwrap()
+}
+
+fn named_app(kind: &str) -> VdfMap {
+    let mut app = VdfMap::new();
+    app.set_path(NAME, text("Title")).unwrap();
+    app.set_path(&["appinfo", "common", "type"], text(kind))
+        .unwrap();
+    app
+}
+
+#[test]
+fn launchability_requires_a_display_name_and_a_supported_library_type() {
+    let with_launch = |kind| {
+        let mut app = named_app(kind);
+        app.set_path(
+            &["appinfo", "config", "launch", "0", "executable"],
+            text("run"),
+        )
+        .unwrap();
+        app
+    };
+    let mut unnamed = with_launch("Game");
+    unnamed.remove_path(NAME);
+    let mut localized = unnamed.clone();
+    localized
+        .set_path(
+            &["appinfo", "common", "name_localized", "english"],
+            text("Local"),
+        )
+        .unwrap();
+    let mut blank = with_launch("Game");
+    blank.set_path(NAME, text("  ")).unwrap();
+    let mut untyped = with_launch("Game");
+    untyped.remove_path(&["appinfo", "common", "type"]);
+    let catalog = launch_catalog(vec![
+        with_launch("Game"),
+        with_launch("Tool"),
+        with_launch("Demo"),
+        with_launch("APPLICATION"),
+        with_launch("bEtA"),
+        with_launch("mod"),
+        localized,
+        with_launch("DLC"),
+        with_launch("Config"),
+        with_launch("Music"),
+        unnamed,
+        blank,
+        untyped,
+    ]);
+    let entries = catalog.entries();
+    assert!(entries.iter().all(|e| e.has_launch_entries));
+    assert_eq!(catalog.filter(&CatalogFilter::default()).len(), 13);
+    let visible = catalog.filter(&CatalogFilter {
+        launchable_only: true,
+        ..Default::default()
+    });
+    assert_eq!(visible, entries[..7].iter().collect::<Vec<_>>());
+    assert_eq!(catalog.launchable_count(), 7);
+    assert_eq!(catalog.hidden_count(), 6);
+    assert_eq!(
+        catalog.distinct_app_types_for(true),
+        ["APPLICATION", "Demo", "Game", "Tool", "bEtA", "mod"]
+    );
+    assert_eq!(
+        catalog.distinct_app_types_for(false),
+        catalog.distinct_app_types()
+    );
+    assert!(catalog.distinct_app_types().contains(&"DLC".to_owned()));
+}
+
+#[test]
+fn launch_entries_require_a_child_map_with_a_nonblank_string_executable() {
+    let mut launch = VdfMap::new();
+    launch.set("0", text("not a map"));
+    launch.set_path(&["1", "arguments"], text("play")).unwrap();
+    launch.set_path(&["2", "executable"], text(" \t ")).unwrap();
+    launch
+        .set_path(&["3", "executable"], VdfValue::Int32(1))
+        .unwrap();
+    let mut apps = vec![named_app("Tool")];
+    let invalid = launch.clone();
+    launch.set_path(&["4", "executable"], text("run")).unwrap();
+    for value in [
+        text("not a map"),
+        VdfValue::Map(VdfMap::new()),
+        VdfValue::Map(invalid),
+        VdfValue::Map(launch),
+    ] {
+        let mut app = named_app("Game");
+        app.set_path(&["appinfo", "config", "launch"], value)
+            .unwrap();
+        apps.push(app);
+    }
+    let catalog = launch_catalog(apps);
+    for (entry, expected) in catalog
+        .entries()
+        .iter()
+        .zip([false, false, false, false, true])
+    {
+        assert_eq!(entry.has_launch_entries, expected);
+        assert_eq!(entry.launchable, expected);
     }
 }
 

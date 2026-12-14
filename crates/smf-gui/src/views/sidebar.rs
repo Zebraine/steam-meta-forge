@@ -2,7 +2,8 @@ use std::ops::Range;
 
 use gpui_kit::{
     component::{
-        IconName, Sizable, button::Button, h_flex, input::Input, scroll::ScrollableElement, v_flex,
+        IconName, Sizable, button::Button, h_flex, input::Input, scroll::ScrollableElement,
+        tooltip::Tooltip, v_flex,
     },
     prelude::FluentBuilder,
     *,
@@ -18,10 +19,7 @@ impl LibraryBrowser {
         let state = &self.state;
         let filter = &state.filter;
         let count = state.filtered_entries().len();
-        let total = state
-            .library
-            .as_ref()
-            .map_or(0, |l| l.catalog.entries().len());
+        let total = state.visible_total_count();
         let search = Input::new(&self.search)
             .cleanable(true)
             .aria_label(self.strings.search)
@@ -50,6 +48,27 @@ impl LibraryBrowser {
                 .child(icon(name, if selected { p.blue } else { p.secondary }, 14.))
                 .child(label)
         };
+        let (label, eye, hint) = if state.show_hidden() {
+            (
+                self.strings.showing_hidden,
+                IconName::Eye,
+                self.strings.hide_hidden_hint,
+            )
+        } else {
+            (
+                self.strings.show_hidden,
+                IconName::EyeOff,
+                self.strings.show_hidden_hint,
+            )
+        };
+        let show_hidden = toggle(
+            label,
+            eye,
+            state.show_hidden(),
+            GuiState::toggle_show_hidden,
+        )
+        .child(format!("({})", state.hidden_count()))
+        .tooltip(move |window, cx| Tooltip::new(hint).build(window, cx));
         let mut types = vec![(self.strings.all.to_owned(), None, filter.app_type.is_none())];
         types.extend(state.distinct_app_types().iter().map(|t| {
             (
@@ -111,6 +130,7 @@ impl LibraryBrowser {
                                 GuiState::toggle_modified_only,
                             )),
                     )
+                    .child(h_flex().child(show_hidden))
                     .child(
                         h_flex()
                             .justify_between()
@@ -143,7 +163,7 @@ impl LibraryBrowser {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(self.strings.library),
                     )
-                    .child(format!("{count} / {total} {}", self.strings.apps)),
+                    .child(format!("{count} / {}", self.strings.app_count(total))),
             )
             .child(
                 div()
@@ -177,7 +197,7 @@ impl LibraryBrowser {
         let selected = self.state.selected_appid == Some(id);
         let name = entry
             .display_name()
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
             .map_or_else(|| format!("{} {id}", self.strings.app), str::to_owned);
         let initial = name
             .chars()

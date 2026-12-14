@@ -212,7 +212,7 @@ fn list_filters_cached_names_types_and_configured_patches() {
     assert_eq!(rows[2]["has_patch"], false);
     let expected = json!([{
         "appid":286,"app_type":"Game","has_patch":true,"name":"Orchard",
-        "installed":false,"patch_state":"disabled","localized_name":null,
+        "installed":false,"launchable":true,"patch_state":"disabled","localized_name":null,
         "size_on_disk":null,"icon_path":null
     }]);
     for filters in [
@@ -228,6 +228,32 @@ fn list_filters_cached_names_types_and_configured_patches() {
     assert_eq!(s.json(&["list", "--limit", "0"]), json!([]));
     let table = s.ok(&["list", "--app-type", "tool"]);
     assert!(table.contains("APPID") && table.contains("Orchard Tools") && !table.contains("286"));
+}
+
+#[test]
+fn list_launchable_only_hides_dlc_and_unnamed_apps() {
+    let s = Sandbox::new();
+    let mut shard = s.store.load_shard(0).unwrap();
+    let mut unnamed = shard.parse_app(299).unwrap().unwrap();
+    unnamed.remove_path(&["appinfo", "common", "name"]);
+    unnamed
+        .set_path(
+            &["appinfo", "config", "launch", "0", "executable"],
+            VdfValue::String("tool".into()),
+        )
+        .unwrap();
+    shard.set_app_vdf(299, unnamed).unwrap();
+    fs::write(s.store.shard_path(0), shard.to_bytes().unwrap()).unwrap();
+
+    let rows = s.json(&["list"]);
+    assert_eq!(rows.as_array().unwrap().len(), 3);
+    assert_eq!(rows[0]["app_type"], "DLC");
+    assert_eq!(rows[0]["launchable"], false);
+    assert_eq!(rows[1]["appid"], 286);
+    assert_eq!(rows[1]["launchable"], true);
+    assert!(rows[2]["name"].is_null());
+    assert_eq!(rows[2]["launchable"], false);
+    assert_eq!(s.json(&["list", "--launchable-only"]), json!([rows[1]]));
 }
 
 #[test]

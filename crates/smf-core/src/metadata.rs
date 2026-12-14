@@ -217,14 +217,17 @@ fn update_field(
     Ok(())
 }
 
+pub(crate) fn launch_maps(vdf: &VdfMap) -> impl Iterator<Item = (&str, &VdfMap)> {
+    vdf.get_path(LAUNCH_PATH)
+        .and_then(VdfValue::as_map)
+        .into_iter()
+        .flat_map(VdfMap::entries)
+        .filter_map(|(id, item)| Some((id.as_str(), item.as_map()?)))
+}
+
 pub fn extract_launch_entries(vdf: &VdfMap) -> Vec<LaunchEntry> {
-    let Some(launch) = vdf.get_path(LAUNCH_PATH).and_then(VdfValue::as_map) else {
-        return Vec::new();
-    };
-    launch
-        .entries()
-        .iter()
-        .filter_map(|(id, item)| Some(LaunchEntry::from_map(id, item.as_map()?)))
+    launch_maps(vdf)
+        .map(|(id, item)| LaunchEntry::from_map(id, item))
         .collect()
 }
 

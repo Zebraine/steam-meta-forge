@@ -6,9 +6,12 @@ use std::{
 use serde::Serialize;
 
 use crate::{
-    AppInfoStore, CoreError, PatchSet, SteamLibraryIndex, V42Store, VdfValue, metadata::company,
+    AppInfoStore, CoreError, PatchSet, SteamLibraryIndex, V42Store, VdfValue,
+    metadata::{company, launch_maps},
     resolve_app_icon,
 };
+
+const LAUNCHABLE_TYPES: &[&str] = &["game", "application", "tool", "demo", "beta", "mod"];
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PatchState {
@@ -25,6 +28,8 @@ pub struct AppCatalogEntry {
     pub localized_name: Option<String>,
     pub sort_as: Option<String>,
     pub app_type: Option<String>,
+    pub has_launch_entries: bool,
+    pub launchable: bool,
     pub developer: Option<String>,
     pub publisher: Option<String>,
     pub oslist: Option<String>,
@@ -70,6 +75,7 @@ pub struct CatalogFilter {
     pub app_type: Option<String>,
     pub installed_only: bool,
     pub modified_only: bool,
+    pub launchable_only: bool,
     pub sort_by: CatalogSort,
 }
 
@@ -77,6 +83,7 @@ pub struct CatalogFilter {
 pub struct AppCatalog {
     // AppID order is invariant. Sorting a filtered view never changes this vector.
     entries: Vec<AppCatalogEntry>,
+    launchable_count: usize,
 }
 
 impl AppCatalog {
@@ -119,13 +126,21 @@ impl AppCatalog {
                 .iter()
                 .find_map(|lang| names?.get_ignore_ascii_case(lang)?.as_str());
             let size_on_disk = library.and_then(|index| index.size_on_disk(appid));
-            entries.push(AppCatalogEntry {
+            let has_launch_entries = launch_maps(&vdf).any(|(_, launch)| {
+                launch
+                    .get("executable")
+                    .and_then(VdfValue::as_str)
+                    .is_some_and(|exe| !exe.trim().is_empty())
+            });
+            let mut entry = AppCatalogEntry {
                 appid,
                 shard: context.shard,
                 name: text("name").map(str::to_owned),
                 localized_name: localized_name.map(str::to_owned),
                 sort_as: text("sort_as").map(str::to_owned),
                 app_type: text("type").map(str::to_owned),
+                has_launch_entries,
+                launchable: false,
                 developer: company(&vdf, "developer").map(str::to_owned),
                 publisher: company(&vdf, "publisher").map(str::to_owned),
                 oslist: text("oslist").map(str::to_owned),
@@ -135,17 +150,37 @@ impl AppCatalog {
                 size_on_disk,
                 patch_state: PatchState::None,
                 patch_op_count: 0,
-            });
+            };
+            entry.launchable = has_launch_entries
+                && entry.display_name().is_some_and(|s| !s.trim().is_empty())
+                && entry.app_type.as_deref().is_some_and(|kind| {
+                    LAUNCHABLE_TYPES
+                        .iter()
+                        .any(|t| kind.eq_ignore_ascii_case(t))
+                });
+            entries.push(entry);
             Ok(())
         })?;
         entries.sort_unstable_by_key(|e| e.appid);
-        let mut catalog = Self { entries };
+        let launchable_count = entries.iter().filter(|e| e.launchable).count();
+        let mut catalog = Self {
+            entries,
+            launchable_count,
+        };
         catalog.refresh_patch_states(patches);
         Ok(catalog)
     }
 
     pub fn entries(&self) -> &[AppCatalogEntry] {
         &self.entries
+    }
+
+    pub fn launchable_count(&self) -> usize {
+        self.launchable_count
+    }
+
+    pub fn hidden_count(&self) -> usize {
+        self.entries.len() - self.launchable_count
     }
 
     pub fn filter(&self, filter: &CatalogFilter) -> Vec<&AppCatalogEntry> {
@@ -159,7 +194,8 @@ impl AppCatalog {
             .entries
             .iter()
             .filter(|e| {
-                (!filter.installed_only || e.installed)
+                (!filter.launchable_only || e.launchable)
+                    && (!filter.installed_only || e.installed)
                     && (!filter.modified_only || e.patch_state != PatchState::None)
                     && filter.app_type.as_ref().is_none_or(|t| {
                         e.app_type
@@ -206,8 +242,13 @@ impl AppCatalog {
     }
 
     pub fn distinct_app_types(&self) -> Vec<String> {
+        self.distinct_app_types_for(false)
+    }
+
+    pub fn distinct_app_types_for(&self, launchable_only: bool) -> Vec<String> {
         self.entries
             .iter()
+            .filter(|e| !launchable_only || e.launchable)
             .filter_map(|e| e.app_type.as_deref())
             .collect::<BTreeSet<_>>()
             .into_iter()

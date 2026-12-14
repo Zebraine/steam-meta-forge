@@ -201,6 +201,10 @@ strings! {
     installed: "Installed", "已安装";
     not_installed: "Not Installed", "未安装";
     modified: "Modified", "已修改";
+    show_hidden: "Show hidden", "显示隐藏项";
+    showing_hidden: "Showing hidden items", "已显示隐藏项";
+    show_hidden_hint: "Include DLC, unnamed entries, configs and apps without a launch command.", "显示 DLC、未命名条目、配置和没有启动项的应用。";
+    hide_hidden_hint: "Show only launchable apps.", "仅显示可启动的应用。";
     library: "LIBRARY", "游戏库";
     apps: "apps", "个应用";
     app: "App", "应用";

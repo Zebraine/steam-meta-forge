@@ -172,6 +172,7 @@ struct AppSummary<'a> {
     name: Option<&'a str>,
     localized_name: Option<&'a str>,
     app_type: Option<&'a str>,
+    launchable: bool,
     installed: bool,
     size_on_disk: Option<u64>,
     icon_path: Option<&'a Path>,
@@ -196,6 +197,7 @@ pub fn list(ctx: &Context<'_>, args: ListArgs, out: Output<'_>) -> Result<(), Cl
         app_type: args.app_type,
         installed_only: args.installed_only,
         modified_only: args.modified_only,
+        launchable_only: args.launchable_only,
         sort_by: match args.sort {
             ListSort::Appid => CatalogSort::AppIdAsc,
             ListSort::Name => CatalogSort::NameAsc,
@@ -212,6 +214,7 @@ pub fn list(ctx: &Context<'_>, args: ListArgs, out: Output<'_>) -> Result<(), Cl
             name: entry.name.as_deref(),
             localized_name: entry.localized_name.as_deref(),
             app_type: entry.app_type.as_deref(),
+            launchable: entry.launchable,
             installed: entry.installed,
             size_on_disk: entry.size_on_disk,
             icon_path: entry.icon_path.as_deref(),

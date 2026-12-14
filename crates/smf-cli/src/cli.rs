@@ -65,6 +65,9 @@ pub struct ListArgs {
     /// Only show apps present in Steam's library index.
     #[arg(long)]
     pub installed_only: bool,
+    /// Only show named, launchable library apps with a configured executable.
+    #[arg(long)]
+    pub launchable_only: bool,
     /// Sort by ID or name, or put modified or installed apps first.
     #[arg(long, value_enum, default_value = "appid")]
     pub sort: ListSort,
