@@ -7,17 +7,17 @@ use super::Sandbox;
 
 fn library() -> Sandbox {
     let s = Sandbox::with_options(&["--config-dir", "settings"]);
-    let root = s.home.path().join(".local/share/Steam");
+    let root = s.steam_root();
     fs::create_dir(root.join("steamapps")).unwrap();
     fs::write(
-        root.join("steamapps/libraryfolders.vdf"),
+        root.join("steamapps").join("libraryfolders.vdf"),
         r#"libraryfolders {
             0 { path "Main Library" apps { 286 5368709120 } }
             1 { path "Other Library" apps { 299 0 286 42 } }
         }"#,
     )
     .unwrap();
-    let assets = root.join("appcache/librarycache/286");
+    let assets = root.join("appcache").join("librarycache").join("286");
     fs::create_dir_all(&assets).unwrap();
     for file in [
         "original.jpg",
@@ -66,7 +66,7 @@ fn library() -> Sandbox {
 #[test]
 fn doctor_and_catalog_use_the_library_index_and_stable_core_sorts() {
     let s = library();
-    let root = s.home.path().join(".local/share/Steam");
+    let root = s.steam_root();
     let info = s.json(&["doctor"]);
     assert_eq!(info["steam_root"], json!(root));
     assert_eq!(info["kind"], "Custom");
@@ -108,7 +108,12 @@ fn doctor_and_catalog_use_the_library_index_and_stable_core_sorts() {
     assert_eq!(rows[0]["installed"], true);
     assert_eq!(
         rows[0]["icon_path"],
-        json!(root.join("appcache/librarycache/286/original.jpg"))
+        json!(
+            root.join("appcache")
+                .join("librarycache")
+                .join("286")
+                .join("original.jpg")
+        )
     );
     assert_eq!(rows[0]["patch_state"], "-");
     assert_eq!(rows[1]["size_on_disk"], 0);
@@ -140,9 +145,10 @@ fn doctor_and_catalog_use_the_library_index_and_stable_core_sorts() {
 fn inspect_reports_metadata_installation_and_artwork_for_the_requested_view() {
     let s = library();
     let dir = s
-        .home
-        .path()
-        .join(".local/share/Steam/appcache/librarycache/286");
+        .steam_root()
+        .join("appcache")
+        .join("librarycache")
+        .join("286");
     s.ok(&[
         "patch",
         "set",
@@ -196,9 +202,7 @@ fn inspect_reports_metadata_installation_and_artwork_for_the_requested_view() {
 fn malformed_library_is_reported_but_raw_inspection_still_works() {
     let s = library();
     fs::write(
-        s.home
-            .path()
-            .join(".local/share/Steam/steamapps/libraryfolders.vdf"),
+        s.steam_root().join("steamapps").join("libraryfolders.vdf"),
         "libraryfolders {",
     )
     .unwrap();
@@ -218,7 +222,7 @@ fn malformed_library_is_reported_but_raw_inspection_still_works() {
 fn configuration_sets_root_and_languages_but_explicit_paths_take_precedence() {
     let s = library();
     let other = Sandbox::new();
-    let configured = other.home.path().join(".local/share/Steam");
+    let configured = other.steam_root();
     let store = ProfileStore::open(s.home.path().join("settings")).unwrap();
     let mut state = store.ensure_initialized().unwrap();
     state.steam_root_override = Some(configured.clone());
@@ -238,9 +242,10 @@ fn configuration_sets_root_and_languages_but_explicit_paths_take_precedence() {
     let rows = s.json(&["--profile", "default", "list", "--sort", "name"]);
     assert_eq!(rows[0]["localized_name"], "Abricot");
     let dir = s
-        .home
-        .path()
-        .join(".local/share/Steam/appcache/librarycache/286");
+        .steam_root()
+        .join("appcache")
+        .join("librarycache")
+        .join("286");
     assert_eq!(
         s.json(&["inspect", "286"])["artwork"]["header"],
         json!(dir.join("fr.jpg"))
@@ -257,7 +262,7 @@ fn apply_and_restore_target_the_configured_installation_without_appinfo() {
     let other = Sandbox::new();
     let store = ProfileStore::open(s.home.path().join("settings")).unwrap();
     let mut state = store.ensure_initialized().unwrap();
-    state.steam_root_override = Some(other.home.path().join(".local/share/Steam"));
+    state.steam_root_override = Some(other.steam_root());
     store.save_state(&state).unwrap();
 
     let before = other.shard(0);

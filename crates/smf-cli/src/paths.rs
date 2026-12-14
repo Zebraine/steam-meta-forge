@@ -1,12 +1,12 @@
 use std::{
-    env, io,
+    io,
     path::{Path, PathBuf},
 };
 
 use clap::Args;
 use smf_core::{
     AppConfigState, AppInfoStore, AppPatch, CoreError, PatchSet, ProfileStore, SteamInstallation,
-    VdfMap, apply_app_patch, resolve_steam_installation,
+    VdfMap, apply_app_patch, default_backups_dir, default_config_dir, resolve_steam_installation,
 };
 
 use crate::CliError;
@@ -16,7 +16,8 @@ pub struct Paths {
     /// Steam root, appcache, appinfo directory, appinfo.vdf or a v42 shard.
     #[arg(long, global = true, value_name = "PATH")]
     appinfo: Option<PathBuf>,
-    /// Configuration root (default: $XDG_CONFIG_HOME/steam-meta-forge).
+    /// Configuration root. Defaults to steam-meta-forge under XDG config,
+    /// macOS Application Support or Windows Roaming AppData.
     #[arg(long, global = true, value_name = "PATH")]
     config_dir: Option<PathBuf>,
     /// Use this profile without switching the active profile.
@@ -25,24 +26,10 @@ pub struct Paths {
     /// Read and write a standalone patch file, bypassing profiles.
     #[arg(long, global = true, value_name = "PATH")]
     patches: Option<PathBuf>,
-    /// Backup root (default: $XDG_DATA_HOME/steam-meta-forge/backups).
+    /// Backup root. Defaults to steam-meta-forge/backups under XDG data,
+    /// macOS Application Support or Windows Local AppData.
     #[arg(long, global = true, value_name = "PATH")]
     backups: Option<PathBuf>,
-}
-
-fn xdg_root(var: &str, fallback: &str) -> Result<PathBuf, CliError> {
-    let base = env::var_os(var)
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| {
-            env::var_os("HOME")
-                .filter(|home| !home.is_empty())
-                .map(|home| PathBuf::from(home).join(fallback))
-        })
-        .ok_or_else(|| {
-            CliError::Invalid(format!("set {var} or HOME to locate steam-meta-forge"))
-        })?;
-    Ok(base.join("steam-meta-forge"))
 }
 
 pub enum PatchSource<'a> {
@@ -79,7 +66,7 @@ impl Paths {
         let root = self
             .config_dir
             .clone()
-            .map_or_else(|| xdg_root("XDG_CONFIG_HOME", ".config"), Ok)?;
+            .map_or_else(default_config_dir, Ok)?;
         Ok(ProfileStore::open(root)?)
     }
 
@@ -108,10 +95,7 @@ impl Paths {
     }
 
     pub fn backups_dir(&self) -> Result<PathBuf, CliError> {
-        self.backups.clone().map_or_else(
-            || Ok(xdg_root("XDG_DATA_HOME", ".local/share")?.join("backups")),
-            Ok,
-        )
+        Ok(self.backups.clone().map_or_else(default_backups_dir, Ok)?)
     }
 }
 

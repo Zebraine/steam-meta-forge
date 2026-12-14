@@ -12,6 +12,10 @@ sha1.workspace = true
 smf-vdf = { path = "../smf-vdf" }
 thiserror.workspace = true
 
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Diagnostics_ToolHelp"] }
+winreg = "0.56"
+
 [dev-dependencies]
 tempfile.workspace = true
 

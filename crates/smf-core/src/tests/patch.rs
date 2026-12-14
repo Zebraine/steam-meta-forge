@@ -85,7 +85,7 @@ fn company_operations_round_trip_and_revert_independently_of_other_targets() {
 #[test]
 fn tagged_json_round_trips_all_types_order_duplicates_and_launch_extras() {
     let temp = tempdir().unwrap();
-    let path = temp.path().join("nested/patch.json");
+    let path = temp.path().join("nested").join("patch.json");
     let value = PatchValue::Map(vec![
         ("same".into(), PatchValue::Int32(-42)),
         ("same".into(), PatchValue::String("-42".into())),

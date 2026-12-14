@@ -40,23 +40,33 @@ impl Sandbox {
             .env("HOME", home)
             .env("XDG_CONFIG_HOME", home.join("cfg"))
             .env("XDG_DATA_HOME", home.join("data"))
+            .env("USERPROFILE", home)
+            .env("APPDATA", home.join("cfg"))
+            .env("LOCALAPPDATA", home.join("data"))
             .args(self.options);
         cmd
     }
 
     fn command(&self) -> Command {
         let mut cmd = self.base_command();
-        cmd.arg("--appinfo")
-            .arg(self.home.path().join(".local/share/Steam"));
+        cmd.arg("--appinfo").arg(self.steam_root());
         cmd
     }
 
+    fn steam_root(&self) -> PathBuf {
+        support::steam_root(self.home.path())
+    }
+
     fn config(&self) -> PathBuf {
-        self.home.path().join("cfg/steam-meta-forge")
+        self.home.path().join("cfg").join("steam-meta-forge")
     }
 
     fn backups(&self) -> PathBuf {
-        self.home.path().join("data/steam-meta-forge/backups")
+        self.home
+            .path()
+            .join("data")
+            .join("steam-meta-forge")
+            .join("backups")
     }
 
     fn shard(&self, index: u8) -> Vec<u8> {
@@ -98,12 +108,12 @@ fn failure(result: Output) -> String {
 }
 
 #[test]
-fn doctor_reports_cache_and_xdg_state_before_and_after_apply() {
+fn doctor_reports_cache_and_platform_paths_before_and_after_apply() {
     let s = Sandbox::new();
     let info = s.json(&["doctor"]);
     assert_eq!(
         info["appinfo_dir"],
-        json!(s.home.path().join(".local/share/Steam/appcache/appinfo"))
+        json!(s.steam_root().join("appcache").join("appinfo"))
     );
     assert_eq!(info["shard_count"], 2);
     assert_eq!(info["appinfo_version"], "V42");
@@ -117,7 +127,7 @@ fn doctor_reports_cache_and_xdg_state_before_and_after_apply() {
     assert_eq!(info["profile_count"], 1);
     assert_eq!(
         info["patches_path"],
-        json!(s.config().join("profiles/default.json"))
+        json!(s.config().join("profiles").join("default.json"))
     );
     assert_eq!(info["patches_exists"], true);
     assert_eq!(info["library_count"], 0);
@@ -139,24 +149,42 @@ fn doctor_reports_cache_and_xdg_state_before_and_after_apply() {
 fn isolated_home_fallback_and_explicit_overrides() {
     let s = Sandbox::new();
     let home = s.home.path();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_smf"));
-    cmd.current_dir(home)
-        .env("HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
-        .env("XDG_DATA_HOME", "relative");
-    #[cfg(not(target_os = "linux"))]
-    cmd.arg("--appinfo")
-        .arg(home.join(".local/share/Steam/appcache"));
+    // Only HOME-based discovery is isolated by the sandbox. On Windows an
+    // explicit fixture prevents discovery from probing the real registry.
+    let mut cmd = if cfg!(any(target_os = "linux", target_os = "macos")) {
+        s.base_command()
+    } else {
+        s.command()
+    };
+    cmd.env_remove("XDG_CONFIG_HOME")
+        .env("XDG_DATA_HOME", "relative")
+        .env_remove("APPDATA")
+        .env("LOCALAPPDATA", "relative");
     let output = cmd.args(["--json", "doctor"]).output().unwrap();
     assert!(output.status.success(), "{output:?}");
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let (config, data) = if cfg!(target_os = "windows") {
+        let appdata = home.join("AppData");
+        (appdata.join("Roaming"), appdata.join("Local"))
+    } else if cfg!(target_os = "macos") {
+        let support = home.join("Library").join("Application Support");
+        (support.clone(), support)
+    } else {
+        (home.join(".config"), home.join(".local").join("share"))
+    };
+    assert_eq!(report["steam_root"], json!(s.steam_root()));
     assert_eq!(
         report["patches_path"],
-        json!(home.join(".config/steam-meta-forge/profiles/default.json"))
+        json!(
+            config
+                .join("steam-meta-forge")
+                .join("profiles")
+                .join("default.json")
+        )
     );
     assert_eq!(
         report["backups_dir"],
-        json!(home.join(".local/share/steam-meta-forge/backups"))
+        json!(data.join("steam-meta-forge").join("backups"))
     );
 
     s.ok(&[
@@ -185,11 +213,7 @@ fn isolated_home_fallback_and_explicit_overrides() {
 #[test]
 fn patch_and_backup_management_work_without_a_steam_installation() {
     let s = Sandbox::new();
-    fs::rename(
-        s.home.path().join(".local/share/Steam"),
-        s.home.path().join("offline"),
-    )
-    .unwrap();
+    fs::rename(s.steam_root(), s.home.path().join("offline")).unwrap();
     s.json(&["patch", "set-meta", "286", "--note", "Offline"]);
     assert_eq!(
         s.json(&["patch", "list"]),

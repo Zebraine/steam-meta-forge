@@ -1,11 +1,26 @@
-use std::fs;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use smf_vdf::{MAGIC_V42, Shard, V42Store, VdfMap, VdfValue, shard_index_for_app};
 use tempfile::{TempDir, tempdir};
 
+pub fn steam_root(home: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        home.join("Library")
+            .join("Application Support")
+            .join("Steam")
+    } else if cfg!(target_os = "linux") {
+        home.join(".local").join("share").join("Steam")
+    } else {
+        home.join("Steam")
+    }
+}
+
 pub fn cache() -> (TempDir, V42Store) {
     let home = tempdir().unwrap();
-    let dir = home.path().join(".local/share/Steam/appcache/appinfo");
+    let dir = steam_root(home.path()).join("appcache").join("appinfo");
     fs::create_dir_all(&dir).unwrap();
     let store = V42Store::open(dir).unwrap();
     let apps = [(286, "Orchard", "Game"), (299, "Orchard Tools", "Tool")];

@@ -1,9 +1,9 @@
-use std::{env, io, path::PathBuf, sync::Arc};
+use std::{io, path::PathBuf, sync::Arc};
 
 use clap::Parser;
 use smf_core::{
-    AppConfigState, CoreError, ProfileStore, SmfWorkspace, SteamInstallation,
-    resolve_steam_installation,
+    AppConfigState, CoreError, ProfileStore, SmfWorkspace, SteamInstallation, default_backups_dir,
+    default_config_dir, resolve_steam_installation,
 };
 
 use crate::state::{LibrarySnapshot, Profiles};
@@ -17,27 +17,14 @@ pub struct Options {
     /// Steam root, appcache, appinfo directory, appinfo.vdf or a v42 shard.
     #[arg(long, value_name = "PATH")]
     pub appinfo: Option<PathBuf>,
-    /// Configuration root (default $XDG_CONFIG_HOME/steam-meta-forge).
+    /// Configuration root. Defaults to steam-meta-forge under XDG config,
+    /// macOS Application Support or Windows Roaming AppData.
     #[arg(long, value_name = "PATH")]
     pub config_dir: Option<PathBuf>,
-    /// Backup root (default $XDG_DATA_HOME/steam-meta-forge/backups).
+    /// Backup root. Defaults to steam-meta-forge/backups under XDG data,
+    /// macOS Application Support or Windows Local AppData.
     #[arg(long, value_name = "PATH")]
     pub backups: Option<PathBuf>,
-}
-
-fn xdg_root(variable: &str, fallback: &str) -> io::Result<PathBuf> {
-    let base = env::var_os(variable)
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| {
-            env::var_os("HOME")
-                .filter(|s| !s.is_empty())
-                .map(|home| PathBuf::from(home).join(fallback))
-        })
-        .ok_or_else(|| {
-            io::Error::other(format!("Set {variable} or HOME to locate steam-meta-forge"))
-        })?;
-    Ok(base.join("steam-meta-forge"))
 }
 
 impl Options {
@@ -45,7 +32,7 @@ impl Options {
         let root = self
             .config_dir
             .clone()
-            .map_or_else(|| xdg_root("XDG_CONFIG_HOME", ".config"), Ok)?;
+            .map_or_else(default_config_dir, Ok)?;
         ProfileStore::open(root)
     }
 
@@ -63,10 +50,7 @@ impl Options {
         installations: &mut Vec<SteamInstallation>,
     ) -> Result<LibrarySnapshot, CoreError> {
         let store = self.profile_store()?;
-        let backups = self.backups.map_or_else(
-            || xdg_root("XDG_DATA_HOME", ".local/share").map(|p| p.join("backups")),
-            Ok,
-        )?;
+        let backups = self.backups.map_or_else(default_backups_dir, Ok)?;
         let configured = store.load_state()?.steam_root_override;
         if let Some(path) = self.appinfo.or(configured) {
             match resolve_steam_installation(Some(&path)) {

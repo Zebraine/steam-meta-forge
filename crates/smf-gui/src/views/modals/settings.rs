@@ -114,7 +114,12 @@ impl Settings {
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_default(),
-                "/path/to/Steam".into(),
+                if cfg!(windows) {
+                    r"C:\Games\Steam"
+                } else {
+                    "/path/to/Steam"
+                }
+                .into(),
             ),
             colors: ThemeColorSlot::ALL.map(|slot| {
                 field(

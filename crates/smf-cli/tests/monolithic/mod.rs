@@ -27,7 +27,7 @@ fn round_trip(magic: u32, label: &str) {
     let mut source = MonolithicAppInfo::from_bytes(&bytes).unwrap();
     source.set_app_vdf(286, map).unwrap();
     let original = source.to_bytes().unwrap();
-    let cache = s.home.path().join(".local/share/Steam/appcache");
+    let cache = s.steam_root().join("appcache");
     let path = cache.join("appinfo.vdf");
     fs::write(&path, &original).unwrap();
     // A migrated cache must keep using its shards even with this file present.

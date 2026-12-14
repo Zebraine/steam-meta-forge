@@ -21,7 +21,7 @@ fn initializes_empty_store_and_preserves_preferences_across_reopen() {
     let mut state = store.ensure_initialized().unwrap();
     assert_eq!(state, AppConfigState::default());
     assert!(root.join("state.json").is_file());
-    assert!(root.join("profiles/default.json").is_file());
+    assert!(root.join("profiles").join("default.json").is_file());
     assert_eq!(store.load_active_profile().unwrap(), PatchSet::default());
     state.preferred_languages = vec!["schinese".into(), "english".into()];
     state.steam_root_override = Some(temp.path().join("Steam"));
@@ -131,7 +131,7 @@ fn export_and_import_validate_before_overwriting() {
     store.ensure_initialized().unwrap();
     let source = sample();
     store.save_profile("another", &source).unwrap();
-    let export = temp.path().join("out/export.json");
+    let export = temp.path().join("out").join("export.json");
     store.export_profile("another", &export).unwrap();
     assert_eq!(PatchSet::load_from_file(&export).unwrap(), source);
     assert_eq!(store.import_profile(&export, "new", false).unwrap(), source);

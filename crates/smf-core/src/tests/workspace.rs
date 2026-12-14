@@ -37,7 +37,10 @@ fn workspace_projects_localized_catalog_and_preview_from_same_profile() {
     assert_eq!(detail.raw_vdf.get_path(NAME), Some(&text("Original")));
     assert_eq!(detail.effective_vdf.get_path(NAME), Some(&text("Edited")));
     let assets = ws.installation.librarycache_dir.join("286");
-    assert_eq!(detail.artwork.header, Some(assets.join("hash/fr.jpg")));
+    assert_eq!(
+        detail.artwork.header,
+        Some(assets.join("hash").join("fr.jpg"))
+    );
     assert_eq!(detail.artwork.icon, Some(assets.join("replacement.png")));
     assert!(detail.installed);
     assert_eq!(detail.install_folder, Some(PathBuf::from("Other Library")));

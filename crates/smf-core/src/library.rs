@@ -77,7 +77,7 @@ impl SteamLibraryIndex {
     }
 
     pub fn load_optional_from_steam_root(steam_root: &Path) -> Result<Self, CoreError> {
-        Self::load_optional_from_file(&steam_root.join("steamapps/libraryfolders.vdf"))
+        Self::load_optional_from_file(&steam_root.join("steamapps").join("libraryfolders.vdf"))
     }
 
     pub(crate) fn load_optional_from_file(path: &Path) -> Result<Self, CoreError> {
@@ -119,7 +119,7 @@ mod tests {
     #[test]
     fn indexes_multiple_libraries_and_preserves_zero_and_large_sizes() {
         let temp = tempdir().unwrap();
-        let path = temp.path().join("steamapps/libraryfolders.vdf");
+        let path = temp.path().join("steamapps").join("libraryfolders.vdf");
         fs::create_dir(path.parent().unwrap()).unwrap();
         fs::write(
             &path,
@@ -154,7 +154,7 @@ mod tests {
         let temp = tempdir().unwrap();
         let load = || SteamLibraryIndex::load_optional_from_steam_root(temp.path());
         assert_eq!(load().unwrap(), SteamLibraryIndex::default());
-        let path = temp.path().join("steamapps/libraryfolders.vdf");
+        let path = temp.path().join("steamapps").join("libraryfolders.vdf");
         assert!(SteamLibraryIndex::load_from_file(&path).is_err());
         fs::create_dir(path.parent().unwrap()).unwrap();
         for invalid in [

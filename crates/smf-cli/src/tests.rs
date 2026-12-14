@@ -3,13 +3,16 @@ use std::{ffi::OsString, path::Path};
 use clap::Parser;
 use smf_core::{PatchOp, PatchSet, VdfMap, VdfValue};
 
-use super::{Cli, CliError, run_to, support::cache};
+use super::{
+    Cli, CliError, run_to,
+    support::{cache, steam_root},
+};
 
 fn execute(home: &Path, args: &[&str]) -> Result<Vec<u8>, CliError> {
     let argv = [
         OsString::from("smf"),
         "--appinfo".into(),
-        home.join(".local/share/Steam").into(),
+        steam_root(home).into(),
         "--patches".into(),
         home.join("patches.json").into(),
         "--backups".into(),

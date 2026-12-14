@@ -15,6 +15,15 @@ use crate::{
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    // Respect the Windows read-only attribute without clearing it to force a rename.
+    #[cfg(target_os = "windows")]
+    if fs::metadata(path).is_ok_and(|meta| meta.permissions().readonly()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is read-only", path.display()),
+        )
+        .into());
+    }
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]

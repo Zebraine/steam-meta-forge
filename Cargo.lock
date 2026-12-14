@@ -6427,6 +6427,8 @@ dependencies = [
  "smf-vdf",
  "tempfile",
  "thiserror 2.0.21",
+ "windows-sys 0.101.0",
+ "winreg",
 ]
 
 [[package]]

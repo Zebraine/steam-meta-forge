@@ -12,7 +12,7 @@ use crate::{
 pub(super) fn installation() -> (TempDir, SteamInstallation) {
     let temp = tempdir().unwrap();
     let root = temp.path().join("Steam");
-    let dir = root.join("appcache/appinfo");
+    let dir = root.join("appcache").join("appinfo");
     fs::create_dir_all(&dir).unwrap();
     let store = V42Store::open(dir).unwrap();
     for (index, ids) in [(0, &[286, 299][..]), (2, &[87][..]), (3, &[142][..])] {
@@ -71,12 +71,12 @@ pub(super) fn installation() -> (TempDir, SteamInstallation) {
     let images = installation.librarycache_dir.join("286");
     fs::create_dir_all(images.join("hash")).unwrap();
     for path in [
-        "hash/fr.jpg",
-        "hash/en.jpg",
-        "iconhash.jpg",
-        "replacement.png",
+        images.join("hash").join("fr.jpg"),
+        images.join("hash").join("en.jpg"),
+        images.join("iconhash.jpg"),
+        images.join("replacement.png"),
     ] {
-        fs::write(images.join(path), []).unwrap();
+        fs::write(path, []).unwrap();
     }
     fs::create_dir(root.join("steamapps")).unwrap();
     fs::write(
@@ -130,7 +130,7 @@ fn catalog_joins_metadata_installation_and_patches_without_changing_raw_fields()
     assert_eq!(row.oslist.as_deref(), Some("linux,windows"));
     assert_eq!(
         row.icon_path,
-        Some(install.librarycache_dir.join("286/iconhash.jpg"))
+        Some(install.librarycache_dir.join("286").join("iconhash.jpg"))
     );
     assert_eq!(row.size_on_disk, Some(5678901234));
     assert_eq!(row.patch_state, PatchState::Enabled);

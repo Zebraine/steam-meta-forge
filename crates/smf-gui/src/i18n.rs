@@ -79,6 +79,7 @@ impl Strings {
             SteamInstallKind::Flatpak => "Flatpak",
             SteamInstallKind::Snap => "Snap",
             SteamInstallKind::MacOsDefault => self.mac_default,
+            SteamInstallKind::WindowsRegistry => self.win_registry,
             SteamInstallKind::WindowsDefault => self.win_default,
         }
     }
@@ -217,6 +218,7 @@ strings! {
     select_install: "Select a Steam installation", "选择 Steam 安装目录";
     native: "Native", "原生安装";
     mac_default: "macOS Default", "macOS 默认安装";
+    win_registry: "Windows (Registry)", "Windows（注册表）";
     win_default: "Windows Default", "Windows 默认安装";
     reload: "Reload", "重新加载";
     reload_hint: "Rescan appinfo, libraries and Steam processes", "重新扫描应用缓存、游戏库和 Steam 进程";
@@ -534,6 +536,14 @@ mod tests {
     fn dynamic_labels_preserve_data_and_use_the_active_language() {
         let en = tr(UiLanguage::En);
         let zh = tr(UiLanguage::ZhCn);
+        assert_eq!(
+            en.installation(SteamInstallKind::WindowsRegistry),
+            "Windows (Registry)"
+        );
+        assert_eq!(
+            zh.installation(SteamInstallKind::WindowsRegistry),
+            "Windows（注册表）"
+        );
         assert_eq!(en.app_count(1), "1 app");
         assert_eq!(en.app_count(2), "2 apps");
         assert_eq!(zh.app_count(2), "2 个应用");

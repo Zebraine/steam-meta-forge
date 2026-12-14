@@ -1,3 +1,4 @@
+mod app_paths;
 pub mod apply;
 pub mod assets;
 pub mod backup;
@@ -14,6 +15,7 @@ pub mod steam_path;
 pub mod text_vdf;
 pub mod workspace;
 
+pub use app_paths::{default_backups_dir, default_config_dir};
 pub use apply::{ApplyOptions, ApplyReport, apply_patches, apply_patches_store, atomic_write};
 pub use assets::{AppArtwork, resolve_app_artwork, resolve_app_icon};
 pub use backup::{

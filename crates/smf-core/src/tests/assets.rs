@@ -9,7 +9,8 @@ use super::text;
 use crate::{AppArtwork, VdfMap, resolve_app_artwork, resolve_app_icon};
 
 fn file(root: &Path, name: &str) -> PathBuf {
-    let path = root.join(name);
+    let mut path = root.to_owned();
+    path.extend(name.split('/'));
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, []).unwrap();
     path
@@ -103,7 +104,7 @@ fn standard_filenames_precede_flat_files_and_skip_directories() {
     };
     let resolve = || resolve_app_artwork(root, 7, &VdfMap::new(), &[]);
     assert_eq!(resolve(), flat);
-    fs::create_dir_all(root.join("7/library_header.jpg")).unwrap();
+    fs::create_dir_all(root.join("7").join("library_header.jpg")).unwrap();
     let second = AppArtwork {
         hero: Some(file(root, "7/library_hero.jpg")),
         logo: Some(file(root, "7/logo.png")),
@@ -112,7 +113,7 @@ fn standard_filenames_precede_flat_files_and_skip_directories() {
         ..flat
     };
     assert_eq!(resolve(), second);
-    fs::remove_dir(root.join("7/library_header.jpg")).unwrap();
+    fs::remove_dir(root.join("7").join("library_header.jpg")).unwrap();
     let header = file(root, "7/library_header.jpg");
     assert_eq!(resolve().header, Some(header));
     let capsule = file(root, "7/library_capsule.jpg");
@@ -127,7 +128,7 @@ fn standard_filenames_precede_flat_files_and_skip_directories() {
 fn rejects_untrusted_paths_before_checking_fallbacks() {
     let temp = tempdir().unwrap();
     let root = temp.path();
-    fs::create_dir_all(root.join("7/sub")).unwrap();
+    fs::create_dir_all(root.join("7").join("sub")).unwrap();
     let secret = file(root, "secret.jpg");
     file(root, "7/secret.jpg");
     file(root, "7/.jpg");
@@ -135,8 +136,8 @@ fn rejects_untrusted_paths_before_checking_fallbacks() {
     {
         file(root, r"7/..\secret.jpg");
         file(root, r"7/C:\secret.jpg");
-        std::os::unix::fs::symlink(&secret, root.join("7/link")).unwrap();
-        std::os::unix::fs::symlink(&secret, root.join("7/link.jpg")).unwrap();
+        std::os::unix::fs::symlink(&secret, root.join("7").join("link")).unwrap();
+        std::os::unix::fs::symlink(&secret, root.join("7").join("link.jpg")).unwrap();
     }
     for path in [
         "../secret.jpg",

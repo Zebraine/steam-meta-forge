@@ -280,3 +280,26 @@ fn atomic_write_replaces_existing_files_and_cleans_up_on_failed_rename() {
     assert!(dir.is_dir());
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 2);
 }
+
+#[cfg(target_os = "windows")]
+#[test]
+fn atomic_write_preserves_read_only_targets_without_leaving_temporary_files() {
+    let temp = tempdir().unwrap();
+    let path = temp.path().join("out");
+    fs::write(&path, b"original").unwrap();
+    let writable = fs::metadata(&path).unwrap().permissions();
+    let mut readonly = writable.clone();
+    readonly.set_readonly(true);
+    fs::set_permissions(&path, readonly).unwrap();
+
+    assert!(matches!(
+        atomic_write(&path, b"replacement"),
+        Err(CoreError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied
+    ));
+    assert_eq!(fs::read(&path).unwrap(), b"original");
+    assert!(fs::metadata(&path).unwrap().permissions().readonly());
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    fs::set_permissions(&path, writable).unwrap();
+    atomic_write(&path, b"replacement").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"replacement");
+}

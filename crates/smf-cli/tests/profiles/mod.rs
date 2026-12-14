@@ -8,7 +8,7 @@ use super::Sandbox;
 fn lifecycle_preserves_active_selection_and_protects_profiles_offline() {
     let s = Sandbox::with_options(&["--config-dir", "settings"]);
     let home = s.home.path();
-    fs::rename(home.join(".local/share/Steam"), home.join("offline")).unwrap();
+    fs::rename(s.steam_root(), home.join("offline")).unwrap();
     let initial = s.json(&["profile", "list"]);
     assert_eq!(initial.as_array().unwrap().len(), 1);
     assert_eq!(initial[0]["id"], "default");
@@ -66,8 +66,8 @@ fn lifecycle_preserves_active_selection_and_protects_profiles_offline() {
     let exported = s.json(&["profile", "export", "custom", "out/mods.json"]);
     assert_eq!(exported["dest"], "out/mods.json");
     assert_eq!(
-        fs::read(home.join("out/mods.json")).unwrap(),
-        fs::read(home.join("settings/profiles/custom.json")).unwrap()
+        fs::read(home.join("out").join("mods.json")).unwrap(),
+        fs::read(home.join("settings").join("profiles").join("custom.json")).unwrap()
     );
     let imported = s.json(&["profile", "import", "out/mods.json", "imported"]);
     assert_eq!(imported["id"], "imported");
@@ -95,7 +95,13 @@ fn lifecycle_preserves_active_selection_and_protects_profiles_offline() {
         s.json(&["patch", "list"])
     );
     assert_eq!(s.json(&["profile", "delete", "copy"])["deleted"], true);
-    assert!(!home.join("settings/profiles/copy.json").exists());
+    assert!(
+        !home
+            .join("settings")
+            .join("profiles")
+            .join("copy.json")
+            .exists()
+    );
     assert!(!s.config().exists());
 }
 
@@ -226,7 +232,7 @@ fn standalone_files_bypass_state_and_legacy_patches_migrate_once() {
         ])
         .contains("profile not found")
     );
-    assert!(!config.join("profiles/absent.json").exists());
+    assert!(!config.join("profiles").join("absent.json").exists());
 }
 
 #[test]

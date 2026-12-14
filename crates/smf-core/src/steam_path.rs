@@ -15,6 +15,7 @@ pub enum SteamInstallKind {
     Flatpak,
     Snap,
     MacOsDefault,
+    WindowsRegistry,
     WindowsDefault,
     Custom,
 }
@@ -80,8 +81,8 @@ fn resolve_source(path: &Path, kind: SteamInstallKind) -> Result<SteamInstallati
         root.push(".");
     }
     Ok(SteamInstallation {
-        libraryfolders_vdf: root.join("steamapps/libraryfolders.vdf"),
-        librarycache_dir: root.join("appcache/librarycache"),
+        libraryfolders_vdf: root.join("steamapps").join("libraryfolders.vdf"),
+        librarycache_dir: root.join("appcache").join("librarycache"),
         root,
         appinfo_path,
         appinfo_version,
@@ -107,23 +108,73 @@ fn linux_candidates(home: &Path) -> [(PathBuf, SteamInstallKind); 4] {
 #[cfg(any(target_os = "macos", test))]
 fn macos_candidates(home: &Path) -> [(PathBuf, SteamInstallKind); 1] {
     [(
-        home.join("Library/Application Support/Steam"),
+        home.join("Library")
+            .join("Application Support")
+            .join("Steam"),
         SteamInstallKind::MacOsDefault,
     )]
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn windows_candidates(
+fn normalize_windows_registry_root(raw: &str, is_exe: bool) -> Option<PathBuf> {
+    let raw = raw.trim().trim_matches('"').trim();
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    let mut path = raw.replace('/', "\\");
+    if is_exe {
+        // Path::parent on Unix doesn't recognize backslashes or Windows drive roots.
+        let (parent, name) = path.rsplit_once('\\')?;
+        if name.is_empty() {
+            return None;
+        }
+        let keep_separator = parent.is_empty() || parent.ends_with(':');
+        path.truncate(parent.len() + usize::from(keep_separator));
+    }
+    Some(PathBuf::from(path))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_registry_roots<Hive: Copy>(
+    current_user: Hive,
+    local_machine: Hive,
+    read: impl Fn(Hive, &str, &str) -> std::io::Result<String>,
+) -> Vec<PathBuf> {
+    [
+        (current_user, r"Software\Valve\Steam", "SteamPath"),
+        (current_user, r"Software\Valve\Steam", "SteamExe"),
+        (
+            local_machine,
+            r"SOFTWARE\WOW6432Node\Valve\Steam",
+            "InstallPath",
+        ),
+        (local_machine, r"SOFTWARE\Valve\Steam", "InstallPath"),
+    ]
+    .into_iter()
+    .filter_map(|(hive, key, value)| {
+        let raw = read(hive, key, value).ok()?;
+        normalize_windows_registry_root(&raw, value == "SteamExe")
+    })
+    .collect()
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn windows_candidates_with_registry(
+    registry_roots: impl IntoIterator<Item = PathBuf>,
     program_files: impl IntoIterator<Item = PathBuf>,
 ) -> Vec<(PathBuf, SteamInstallKind)> {
-    program_files
+    let defaults = program_files
         .into_iter()
         .map(|base| base.join("Steam"))
         .chain([
             PathBuf::from(r"C:\Program Files (x86)\Steam"),
             PathBuf::from(r"C:\Program Files\Steam"),
         ])
-        .map(|root| (root, SteamInstallKind::WindowsDefault))
+        .map(|root| (root, SteamInstallKind::WindowsDefault));
+    registry_roots
+        .into_iter()
+        .map(|root| (root, SteamInstallKind::WindowsRegistry))
+        .chain(defaults)
         .collect()
 }
 
@@ -155,12 +206,23 @@ pub fn discover_steam_installations() -> Vec<SteamInstallation> {
     #[cfg(target_os = "macos")]
     let candidates = macos_candidates(&home);
     #[cfg(target_os = "windows")]
-    let candidates = windows_candidates(
-        ["ProgramFiles(x86)", "ProgramFiles"]
+    let candidates = {
+        use winreg::{
+            RegKey,
+            enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE},
+        };
+
+        let roots =
+            windows_registry_roots(HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, |hive, key, value| {
+                RegKey::predef(hive).open_subkey(key)?.get_value(value)
+            });
+        let program_files = ["ProgramFiles(x86)", "ProgramFiles"]
             .into_iter()
             .filter_map(std::env::var_os)
-            .map(PathBuf::from),
-    );
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        windows_candidates_with_registry(roots, program_files)
+    };
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     let candidates = [];
     discover_in(candidates)
@@ -204,7 +266,7 @@ mod tests {
             Err(CoreError::SteamNotFound)
         ));
         for root in [&first, &second] {
-            let dir = root.join("appcache/appinfo");
+            let dir = root.join("appcache").join("appinfo");
             fs::create_dir_all(&dir).unwrap();
             let file = dir.join("appinfo_00.vdf");
             fs::write(&file, fixture(0, &[286])).unwrap();
@@ -215,11 +277,11 @@ mod tests {
                 assert_eq!(installation.appinfo_dir, dir);
                 assert_eq!(
                     installation.librarycache_dir,
-                    root.join("appcache/librarycache")
+                    root.join("appcache").join("librarycache")
                 );
                 assert_eq!(
                     installation.libraryfolders_vdf,
-                    root.join("steamapps/libraryfolders.vdf")
+                    root.join("steamapps").join("libraryfolders.vdf")
                 );
                 assert_eq!(installation.kind, SteamInstallKind::Custom);
             }
@@ -227,7 +289,10 @@ mod tests {
         let found = discover_in([missing, second.clone(), first].map(candidate));
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].root, second);
-        assert_eq!(found[0].appinfo_dir, second.join("appcache/appinfo"));
+        assert_eq!(
+            found[0].appinfo_dir,
+            second.join("appcache").join("appinfo")
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -236,16 +301,19 @@ mod tests {
         let temp = tempdir().unwrap();
         let candidates = linux_candidates(temp.path());
         for index in [0, 2, 3] {
-            let dir = candidates[index].0.join("appcache/appinfo");
+            let dir = candidates[index].0.join("appcache").join("appinfo");
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("appinfo_00.vdf"), fixture(0, &[286])).unwrap();
         }
-        let alias = temp.path().join(".steam/steam");
+        let alias = temp.path().join(".steam").join("steam");
         fs::create_dir(alias.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&candidates[0].0, &alias).unwrap();
         let found = discover_in(candidates);
         assert_eq!(found.len(), 3);
-        assert_eq!(found[0].root, temp.path().join(".local/share/Steam"));
+        assert_eq!(
+            found[0].root,
+            temp.path().join(".local").join("share").join("Steam")
+        );
         assert_eq!(found[0].kind, SteamInstallKind::Native);
         assert_eq!(found[1].kind, SteamInstallKind::Flatpak);
         assert_eq!(found[2].kind, SteamInstallKind::Snap);
@@ -254,8 +322,12 @@ mod tests {
     #[test]
     fn macos_candidate_finds_the_application_support_tree() {
         let temp = tempdir().unwrap();
-        let root = temp.path().join("Library/Application Support/Steam");
-        let dir = root.join("appcache/appinfo");
+        let root = temp
+            .path()
+            .join("Library")
+            .join("Application Support")
+            .join("Steam");
+        let dir = root.join("appcache").join("appinfo");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("appinfo_00.vdf"), fixture(0, &[286])).unwrap();
         let found = discover_in(macos_candidates(temp.path()));
@@ -265,23 +337,102 @@ mod tests {
     }
 
     #[test]
-    fn windows_candidates_include_configured_and_default_program_files() {
-        let temp = tempdir().unwrap();
-        let candidates = windows_candidates([temp.path().to_owned()]);
-        assert_eq!(candidates[0].0, temp.path().join("Steam"));
-        assert_eq!(candidates[1].0, Path::new(r"C:\Program Files (x86)\Steam"));
-        assert_eq!(candidates[2].0, Path::new(r"C:\Program Files\Steam"));
-        assert!(
-            candidates
-                .iter()
-                .all(|(_, k)| *k == SteamInstallKind::WindowsDefault)
+    fn normalizes_registry_strings_and_preserves_drive_roots() {
+        for (raw, is_exe, expected) in [
+            (" \"d:/steam\"  ", false, r"d:\steam"),
+            (r#""D:/Steam/steam.exe""#, true, r"D:\Steam"),
+            (
+                r"C:\Program Files (x86)\Steam\steam.exe",
+                true,
+                r"C:\Program Files (x86)\Steam",
+            ),
+            (r"C:\steam.exe", true, "C:\\"),
+            (
+                r"\\server\games/Steam\steam.exe",
+                true,
+                r"\\server\games\Steam",
+            ),
+        ] {
+            assert_eq!(
+                normalize_windows_registry_root(raw, is_exe).unwrap(),
+                Path::new(expected)
+            );
+        }
+        for invalid in ["", "  ", "\"  \"", "C:/steam\0/steam.exe"] {
+            assert_eq!(normalize_windows_registry_root(invalid, false), None);
+            assert_eq!(normalize_windows_registry_root(invalid, true), None);
+        }
+        for invalid in ["steam.exe", "D:/Steam/"] {
+            assert_eq!(normalize_windows_registry_root(invalid, true), None);
+        }
+    }
+
+    #[test]
+    fn registry_lookups_follow_user_then_machine_priority_and_skip_errors() {
+        use std::io::ErrorKind;
+
+        let roots = windows_registry_roots("HKCU", "HKLM", |hive, key, value| {
+            let raw = match (hive, key, value) {
+                ("HKCU", r"Software\Valve\Steam", "SteamPath") => "D:/Client",
+                ("HKCU", r"Software\Valve\Steam", "SteamExe") => r"D:\Alt\steam.exe",
+                ("HKLM", r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath") => r"E:\Steam",
+                ("HKLM", r"SOFTWARE\Valve\Steam", "InstallPath") => r"F:\Steam",
+                _ => panic!("unexpected registry lookup"),
+            };
+            Ok(raw.into())
+        });
+        assert_eq!(
+            roots,
+            [r"D:\Client", r"D:\Alt", r"E:\Steam", r"F:\Steam"].map(PathBuf::from)
         );
+
+        let roots = windows_registry_roots("HKCU", "HKLM", |hive, _, value| match (hive, value) {
+            ("HKCU", "SteamPath") => Err(ErrorKind::NotFound.into()),
+            ("HKCU", "SteamExe") => Ok("D:/Steam/steam.exe".into()),
+            _ => Err(ErrorKind::PermissionDenied.into()),
+        });
+        assert_eq!(roots, [PathBuf::from(r"D:\Steam")]);
+    }
+
+    #[test]
+    fn windows_registry_precedes_program_files_and_wins_duplicates() {
+        use SteamInstallKind::{WindowsDefault, WindowsRegistry};
+        let temp = tempdir().unwrap();
+        let custom = temp.path().join("custom");
+        let program_files = temp.path().join("Programs");
+        let root = program_files.join("Steam");
+        let cache = root.join("appcache");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("appinfo.vdf"), smf_vdf::MAGIC_V41.to_le_bytes()).unwrap();
+        let candidates = windows_candidates_with_registry(
+            [custom.clone(), root.clone()],
+            [program_files, temp.path().to_owned()],
+        );
+        assert_eq!(
+            candidates,
+            [
+                (custom, WindowsRegistry),
+                (root.clone(), WindowsRegistry),
+                (root.clone(), WindowsDefault),
+                (temp.path().join("Steam"), WindowsDefault),
+                (
+                    PathBuf::from(r"C:\Program Files (x86)\Steam"),
+                    WindowsDefault
+                ),
+                (PathBuf::from(r"C:\Program Files\Steam"), WindowsDefault),
+            ]
+        );
+        // Only probe the temporary roots, never the real Program Files directories.
+        let found = discover_in(candidates.into_iter().take(4));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].root, root);
+        assert_eq!(found[0].kind, WindowsRegistry);
     }
 
     #[test]
     fn direct_nonzero_shard_does_not_require_a_sibling() {
         let temp = tempdir().unwrap();
-        let dir = temp.path().join("appcache/appinfo");
+        let dir = temp.path().join("appcache").join("appinfo");
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("appinfo_02.vdf");
         fs::write(&file, fixture(2, &[87])).unwrap();
@@ -311,7 +462,7 @@ mod tests {
                 assert_eq!(install.root, root);
                 assert_eq!(
                     install.libraryfolders_vdf,
-                    root.join("steamapps/libraryfolders.vdf")
+                    root.join("steamapps").join("libraryfolders.vdf")
                 );
                 assert_eq!(install.librarycache_dir, cache.join("librarycache"));
             }

@@ -65,7 +65,7 @@ impl LibraryBrowser {
             Box::new(ProfileForm {
                 id: TextField::new(id, self.strings.profile_id, window, cx),
                 name: TextField::new(name, self.strings.optional_name, window, cx),
-                file: TextField::new("", "/path/to/profile.json", window, cx),
+                file: TextField::new("", "profile.json", window, cx),
                 action,
                 overwrite: false,
             })

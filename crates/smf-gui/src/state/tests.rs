@@ -44,7 +44,7 @@ fn write_app(root: &Path, id: u32, name: &str, kind: &str) {
 
 // Minimal one-entry v42 shards exercise the real core readers, including both checksums.
 fn write_app_map(root: &Path, id: u32, map: &VdfMap) {
-    let dir = root.join("appcache/appinfo");
+    let dir = root.join("appcache").join("appinfo");
     fs::create_dir_all(&dir).unwrap();
     let mut keys = Vec::new();
     let data = encode_binary(map, KeyEncoding::StringTable, &mut keys).unwrap();
@@ -87,12 +87,13 @@ fn fixture() -> (TempDir, Options) {
     write_app(&root, 142, "星图", "Game");
     fs::create_dir(root.join("steamapps")).unwrap();
     fs::write(
-        root.join("steamapps/libraryfolders.vdf"),
+        root.join("steamapps").join("libraryfolders.vdf"),
         r#""libraryfolders" { "0" { "path" "Games" "apps" { "87" "1610612736" } } }"#,
     )
     .unwrap();
-    fs::create_dir_all(root.join("appcache/librarycache")).unwrap();
-    fs::write(root.join("appcache/librarycache/87_icon.jpg"), []).unwrap();
+    let artwork = root.join("appcache").join("librarycache");
+    fs::create_dir_all(&artwork).unwrap();
+    fs::write(artwork.join("87_icon.jpg"), []).unwrap();
 
     let config = temp.path().join("config");
     let store = ProfileStore::open(&config).unwrap();
