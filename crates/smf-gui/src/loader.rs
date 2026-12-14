@@ -1,0 +1,109 @@
+use std::{env, io, path::PathBuf, sync::Arc};
+
+use clap::Parser;
+use smf_core::{
+    CoreError, ProfileStore, SmfWorkspace, SteamInstallation, resolve_steam_installation,
+};
+
+use crate::state::{LibrarySnapshot, Profiles};
+
+#[derive(Clone, Parser)]
+#[command(
+    version,
+    about = "Browse a local Steam v42 library and preview profile changes"
+)]
+pub struct Options {
+    /// Steam root, appcache, appinfo directory or v42 shard.
+    #[arg(long, value_name = "PATH")]
+    pub appinfo: Option<PathBuf>,
+    /// Configuration root (default $XDG_CONFIG_HOME/steam-meta-forge).
+    #[arg(long, value_name = "PATH")]
+    pub config_dir: Option<PathBuf>,
+    /// Backup root (default $XDG_DATA_HOME/steam-meta-forge/backups).
+    #[arg(long, value_name = "PATH")]
+    pub backups: Option<PathBuf>,
+}
+
+fn xdg_root(variable: &str, fallback: &str) -> io::Result<PathBuf> {
+    let base = env::var_os(variable)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            env::var_os("HOME")
+                .filter(|s| !s.is_empty())
+                .map(|home| PathBuf::from(home).join(fallback))
+        })
+        .ok_or_else(|| {
+            io::Error::other(format!("Set {variable} or HOME to locate steam-meta-forge"))
+        })?;
+    Ok(base.join("steam-meta-forge"))
+}
+
+impl Options {
+    // Discovery is supplied by the caller so opening a fixture never touches the host library.
+    pub fn load(
+        self,
+        selected: Option<SteamInstallation>,
+        installations: &mut Vec<SteamInstallation>,
+    ) -> Result<LibrarySnapshot, CoreError> {
+        let config = self
+            .config_dir
+            .map_or_else(|| xdg_root("XDG_CONFIG_HOME", ".config"), Ok)?;
+        let backups = self.backups.map_or_else(
+            || xdg_root("XDG_DATA_HOME", ".local/share").map(|p| p.join("backups")),
+            Ok,
+        )?;
+        let configured = ProfileStore::open(&config)?
+            .load_state()?
+            .steam_root_override;
+        if let Some(path) = self.appinfo.or(configured) {
+            match resolve_steam_installation(Some(&path)) {
+                Ok(custom) => {
+                    let canonical = custom.appinfo_dir.canonicalize()?;
+                    installations.retain(|item| {
+                        item.appinfo_dir.canonicalize().as_ref().ok() != Some(&canonical)
+                    });
+                    installations.insert(0, custom);
+                }
+                Err(error) if selected.is_none() => {
+                    return Err(io::Error::other(format!("{} — {error}", path.display())).into());
+                }
+                Err(_) => {}
+            }
+        }
+
+        let installation = selected
+            .or_else(|| installations.first().cloned())
+            .ok_or(CoreError::SteamNotFound)?;
+        let workspace = SmfWorkspace::open(installation, config, backups)?;
+        let profiles = load_profiles(&workspace.profiles, None)?;
+        let catalog = workspace.load_catalog(&profiles.patches)?;
+        Ok(LibrarySnapshot {
+            workspace: Arc::new(workspace),
+            profiles,
+            catalog,
+        })
+    }
+}
+
+pub fn load_profiles(store: &ProfileStore, target: Option<String>) -> Result<Profiles, CoreError> {
+    let mut summaries = store.list_profiles()?;
+    let switching = target.is_some();
+    let active_profile_id = match target {
+        Some(id) => id,
+        None => store.active_profile_id()?,
+    };
+    let patches = Arc::new(store.load_profile(&active_profile_id)?);
+    // Do all fallible reads first. A failed switch must leave the active profile alone.
+    if switching {
+        store.set_active_profile(&active_profile_id)?;
+    }
+    for summary in &mut summaries {
+        summary.active = summary.id == active_profile_id;
+    }
+    Ok(Profiles {
+        summaries,
+        active_profile_id,
+        patches,
+    })
+}

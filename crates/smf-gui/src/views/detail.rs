@@ -1,0 +1,315 @@
+mod tabs;
+
+use gpui_kit::{
+    component::{IconName, Sizable, h_flex, scroll::ScrollableElement, spinner::Spinner, v_flex},
+    prelude::FluentBuilder,
+    *,
+};
+use smf_core::AppDetail;
+
+use super::{LibraryBrowser, dot, icon};
+use crate::{format::install_status, state::DetailTab};
+
+enum Notice {
+    Loading,
+    Empty,
+    Error,
+}
+
+impl LibraryBrowser {
+    pub(super) fn detail(&self, cx: &Context<Self>) -> Div {
+        let p = self.palette;
+        let state = &self.state;
+        let pane = v_flex().flex_1().min_w_0().bg(p.content).overflow_hidden();
+        if let Some(message) = &state.status_message {
+            return pane.child(self.notice(message, "Reading local data", Notice::Loading));
+        }
+
+        let pane = if state.library.is_some()
+            && let Some(error) = &state.error_message
+        {
+            pane.child(
+                h_flex()
+                    .bg(p.error.opacity(0.14))
+                    .gap(px(8.))
+                    .px(px(16.))
+                    .py(px(7.))
+                    .child(icon(IconName::CircleAlert, p.error, 16.))
+                    .child(format!("Showing the previous library. {error}")),
+            )
+        } else {
+            pane
+        };
+
+        let Some(detail) = &state.selected_detail else {
+            let message = if let Some(error) = &state.detail_error {
+                self.notice("Could not open this app", error, Notice::Error)
+            } else if let Some(id) = state.selected_appid {
+                self.notice("Loading app…", &format!("AppID {id}"), Notice::Loading)
+            } else if state.library.is_none() {
+                let cause = state
+                    .error_message
+                    .as_deref()
+                    .unwrap_or("No Steam installation detected");
+                let guidance = format!(
+                    "{cause}\nTry Reload or use --appinfo <PATH> to open a Steam v42 cache."
+                );
+                self.notice("Steam library unavailable", &guidance, Notice::Error)
+            } else if state
+                .library
+                .as_ref()
+                .is_some_and(|l| l.catalog.entries().is_empty())
+            {
+                self.notice(
+                    "This library is empty",
+                    "Reload after Steam has populated the appinfo cache.",
+                    Notice::Empty,
+                )
+            } else if state.filtered_entries().len() == 0 {
+                self.notice(
+                    "No apps match",
+                    "Try another search or clear a filter.",
+                    Notice::Empty,
+                )
+            } else {
+                self.notice(
+                    "Choose an app",
+                    "Select a title from the library to see its metadata.",
+                    Notice::Empty,
+                )
+            };
+            return pane.child(message);
+        };
+
+        let scroll = |body: Div| {
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .child(
+                    div()
+                        .id("detail-content")
+                        .size_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.detail_scroll)
+                        .child(div().p(px(20.)).child(body)),
+                )
+                .vertical_scrollbar(&self.detail_scroll)
+        };
+        let content = match state.active_tab {
+            DetailTab::Overview => scroll(self.overview(detail)),
+            DetailTab::Metadata => scroll(self.metadata(detail)),
+            DetailTab::LaunchMenu => scroll(self.launch_menu(detail)),
+            DetailTab::RawVdf => self.raw_vdf(cx),
+            DetailTab::PendingDiff => scroll(self.pending_diff(detail, cx)),
+        };
+        pane.child(self.hero(detail))
+            .child(self.status(detail))
+            .child(self.tabs(detail, cx))
+            .child(content)
+    }
+
+    fn notice(&self, title: &str, message: &str, kind: Notice) -> Div {
+        let p = self.palette;
+        v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .gap(px(12.))
+            .p(px(32.))
+            .child(match kind {
+                Notice::Loading => Spinner::new().with_size(px(30.)).into_any_element(),
+                Notice::Empty => icon(IconName::Inbox, p.blue, 36.).into_any_element(),
+                Notice::Error => icon(IconName::CircleAlert, p.warning, 36.).into_any_element(),
+            })
+            .child(
+                div()
+                    .text_size(px(21.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title.to_owned()),
+            )
+            .child(
+                div()
+                    .text_center()
+                    .max_w(px(480.))
+                    .text_color(p.secondary)
+                    .child(message.to_owned()),
+            )
+    }
+
+    fn hero(&self, detail: &AppDetail) -> Div {
+        let p = self.palette;
+        let art = &detail.artwork;
+        let title = detail
+            .effective_metadata
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("App {}", detail.appid));
+        let heading = move || {
+            div()
+                .font_weight(FontWeight::BOLD)
+                .text_size(px(34.))
+                .line_height(px(42.))
+                .line_clamp(2)
+                .child(title.clone())
+                .into_any_element()
+        };
+
+        let brand = if let Some(logo) = &art.logo {
+            img(logo.as_path())
+                .image_cache(&self.artwork_cache)
+                .h(px(84.))
+                .max_w(relative(0.6))
+                .object_fit(ObjectFit::Contain)
+                .with_fallback(heading)
+                .into_any_element()
+        } else {
+            heading()
+        };
+
+        let backdrop = art.hero.as_deref().or(art.header.as_deref());
+        div()
+            .relative()
+            .flex_shrink_0()
+            .h(px(204.))
+            .overflow_hidden()
+            .bg(linear_gradient(
+                115.,
+                linear_color_stop(p.hero, 0.),
+                linear_color_stop(p.sidebar, 1.),
+            ))
+            .when_some(backdrop, |panel, path| {
+                panel.child(
+                    img(path)
+                        .image_cache(&self.artwork_cache)
+                        .absolute()
+                        .size_full()
+                        .object_fit(ObjectFit::Cover),
+                )
+            })
+            .child(div().absolute().size_full().bg(linear_gradient(
+                180.,
+                linear_color_stop(p.input.opacity(0.), 0.16),
+                linear_color_stop(p.top.opacity(0.94), 1.),
+            )))
+            .child(
+                v_flex()
+                    .absolute()
+                    .size_full()
+                    .items_start()
+                    .justify_end()
+                    .px(px(26.))
+                    .pb(px(18.))
+                    .child(brand),
+            )
+    }
+
+    fn status(&self, detail: &AppDetail) -> Div {
+        let p = self.palette;
+        let (patch, color) = match &detail.patch {
+            Some(patch) if patch.enabled => ("Enabled", p.enabled),
+            Some(_) => ("Disabled", p.warning),
+            None => ("None", p.secondary),
+        };
+        let install = if detail.installed {
+            p.installed
+        } else {
+            p.muted
+        };
+        let kind = detail
+            .effective_metadata
+            .app_type
+            .as_deref()
+            .unwrap_or("Unknown");
+        h_flex()
+            .h(px(43.))
+            .flex_shrink_0()
+            .bg(p.top)
+            .gap(px(15.))
+            .px(px(22.))
+            .text_size(px(12.))
+            .text_color(p.secondary)
+            .whitespace_nowrap()
+            .child(
+                div()
+                    .text_color(p.text)
+                    .child(format!("AppID {}", detail.appid)),
+            )
+            .child(
+                div()
+                    .rounded(px(3.))
+                    .px(px(7.))
+                    .py(px(2.))
+                    .bg(p.blue.opacity(0.11))
+                    .text_color(p.blue)
+                    .max_w(px(96.))
+                    .truncate()
+                    .child(kind.to_owned()),
+            )
+            .child(
+                h_flex()
+                    .gap(px(6.))
+                    .child(dot(install))
+                    .child(install_status(detail)),
+            )
+            .child(
+                h_flex()
+                    .gap(px(6.))
+                    .text_color(color)
+                    .child(dot(color))
+                    .child(format!("Patch: {patch}")),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(smf_vdf::shard_filename(detail.shard)),
+            )
+    }
+
+    fn tabs(&self, detail: &AppDetail, cx: &Context<Self>) -> Div {
+        let p = self.palette;
+        h_flex()
+            .flex_shrink_0()
+            .h(px(45.))
+            .px(px(20.))
+            .gap(px(18.))
+            .border_b_1()
+            .border_color(p.border)
+            .bg(p.card)
+            .children(DetailTab::ALL.into_iter().enumerate().map(|(index, tab)| {
+                let label = match tab {
+                    DetailTab::Overview => "Overview".into(),
+                    DetailTab::Metadata => "Metadata".into(),
+                    DetailTab::LaunchMenu => format!(
+                        "Launch Menu ({})",
+                        detail.effective_metadata.launch_entries.len()
+                    ),
+                    DetailTab::RawVdf => "Raw VDF".into(),
+                    DetailTab::PendingDiff => {
+                        format!("Pending Diff ({})", detail.pending_changes.len())
+                    }
+                };
+                let selected = self.state.active_tab == tab;
+                h_flex()
+                    .id(("tab", index))
+                    .h_full()
+                    .px(px(3.))
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .border_b_2()
+                    .border_color(if selected { p.accent } else { p.card })
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if selected { p.blue } else { p.secondary })
+                    .hover(move |s| s.text_color(p.text))
+                    .child(label)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.state.select_tab(tab);
+                        view.prepare_tab();
+                        cx.notify();
+                    }))
+            }))
+    }
+}

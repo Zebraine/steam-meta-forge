@@ -1,0 +1,278 @@
+mod detail;
+mod sidebar;
+mod top_bar;
+
+use std::time::Duration;
+
+use gpui_kit::{
+    component::{
+        ActiveTheme, Icon, IconName, Sizable,
+        button::Button,
+        h_flex,
+        input::{InputEvent, InputState},
+        menu::{DropdownMenu, PopupMenuItem},
+        v_flex,
+    },
+    *,
+};
+use smf_core::{SteamInstallation, detect_running_steam_pids, discover_steam_installations};
+
+use crate::{
+    format::{VdfTree, vdf_tree},
+    loader::{Options, load_profiles},
+    state::{DetailTab, GuiState},
+    theme::ThemePalette,
+};
+
+pub struct LibraryBrowser {
+    options: Options,
+    state: GuiState,
+    palette: ThemePalette,
+    search: Entity<InputState>,
+    _search_events: Subscription,
+    _process_watch: Task<()>,
+    detail_task: Option<Task<()>>,
+    list_scroll: UniformListScrollHandle,
+    detail_scroll: ScrollHandle,
+    raw_scroll: UniformListScrollHandle,
+    raw_tree: Option<VdfTree>,
+    // GPUI's global cache otherwise keeps every decoded full-size hero until exit.
+    artwork_cache: Entity<RetainAllImageCache>,
+    icon_cache: Entity<RetainAllImageCache>,
+}
+
+impl LibraryBrowser {
+    pub fn new(
+        options: Options,
+        palette: ThemePalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search name, AppID or publisher"));
+        let events = cx.subscribe(&search, |this: &mut Self, input, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                let query = input.read(cx).value();
+                this.filter(|state| state.set_query(&query), cx);
+            }
+        });
+
+        let watch = cx.spawn(async |view, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                let pids = cx
+                    .background_spawn(async { detect_running_steam_pids() })
+                    .await;
+                if view
+                    .update(cx, |view, cx| {
+                        if view.state.steam_pids != pids {
+                            view.state.steam_pids = pids;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let mut view = Self {
+            options,
+            palette,
+            search,
+            state: GuiState::default(),
+            _search_events: events,
+            _process_watch: watch,
+            detail_task: None,
+            list_scroll: UniformListScrollHandle::new(),
+            detail_scroll: ScrollHandle::new(),
+            raw_scroll: UniformListScrollHandle::new(),
+            raw_tree: None,
+            artwork_cache: RetainAllImageCache::new(cx),
+            icon_cache: RetainAllImageCache::new(cx),
+        };
+        view.reload(None, cx);
+        view
+    }
+
+    fn reload(&mut self, selected: Option<SteamInstallation>, cx: &mut Context<Self>) {
+        if self.state.loading {
+            return;
+        }
+        self.state.start_loading("Scanning Steam v42 library…");
+        cx.notify();
+        let options = self.options.clone();
+        let scan = cx.background_spawn(async move {
+            let mut installations = discover_steam_installations();
+            let library = options.load(selected, &mut installations);
+            (library, installations, detect_running_steam_pids())
+        });
+        cx.spawn(async move |view, cx| {
+            let (result, installations, pids) = scan.await;
+            _ = view.update(cx, |view, cx| {
+                view.state.discovered_installations = installations;
+                view.state.steam_pids = pids;
+                match result {
+                    Ok(snapshot) => {
+                        view.icon_cache = RetainAllImageCache::new(cx);
+                        view.state.set_library(snapshot);
+                        view.reveal_selection();
+                        view.load_detail(cx);
+                    }
+                    Err(err) => view.state.load_failed(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn switch_profile(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(library) = &self.state.library else {
+            return;
+        };
+        if self.state.loading || id == library.profiles.active_profile_id {
+            return;
+        }
+        let store = library.workspace.profiles.clone();
+        self.state.start_loading("Switching profile…");
+        cx.notify();
+        let change = cx.background_spawn(async move { load_profiles(&store, Some(id)) });
+        cx.spawn(async move |view, cx| {
+            let result = change.await;
+            _ = view.update(cx, |view, cx| {
+                match result {
+                    Ok(profiles) => {
+                        view.state.set_profiles(profiles);
+                        view.reveal_selection();
+                        view.load_detail(cx);
+                    }
+                    Err(err) => view.state.load_failed(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn reveal_selection(&self) {
+        if let Some(index) = self
+            .state
+            .filtered_entries()
+            .position(|e| Some(e.appid) == self.state.selected_appid)
+        {
+            self.list_scroll
+                .scroll_to_item(index, ScrollStrategy::Nearest);
+        }
+    }
+
+    fn filter(&mut self, update: impl FnOnce(&mut GuiState), cx: &mut Context<Self>) {
+        let previous = self.state.selected_appid;
+        update(&mut self.state);
+        self.list_scroll
+            .scroll_to_item_strict(0, ScrollStrategy::Top);
+        if previous != self.state.selected_appid {
+            self.load_detail(cx);
+        }
+        cx.notify();
+    }
+
+    fn load_detail(&mut self, cx: &mut Context<Self>) {
+        // Dropping the old GPUI task cancels its continuation, including on a
+        // profile reload where the AppID stays the same but its data changes.
+        self.detail_task = None;
+        self.detail_scroll.set_offset(Point::default());
+        self.raw_scroll = UniformListScrollHandle::new();
+        self.raw_tree = None;
+        self.artwork_cache = RetainAllImageCache::new(cx);
+        let (Some(library), Some(appid)) = (&self.state.library, self.state.selected_appid) else {
+            return;
+        };
+        let workspace = library.workspace.clone();
+        let patches = library.profiles.patches.clone();
+        let read = cx.background_spawn(async move { workspace.load_app_detail(appid, &patches) });
+        self.detail_task = Some(cx.spawn(async move |view, cx| {
+            let result = read.await;
+            _ = view.update(cx, |view, cx| {
+                match result {
+                    Ok(Some(detail)) => {
+                        view.state.selected_detail = Some(detail);
+                        view.prepare_tab();
+                    }
+                    Ok(None) => {
+                        view.state.detail_error = Some(format!(
+                            "App {appid} is no longer in the cache. Reload the library."
+                        ))
+                    }
+                    Err(err) => view.state.detail_error = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn prepare_tab(&mut self) {
+        self.detail_scroll.set_offset(Point::default());
+        if self.state.active_tab == DetailTab::RawVdf
+            && self.raw_tree.is_none()
+            && let Some(detail) = &self.state.selected_detail
+        {
+            self.raw_tree = Some(vdf_tree(&detail.effective_vdf));
+        }
+    }
+
+    fn menu<T: Clone + 'static>(
+        button: Button,
+        choices: Vec<(String, T, bool)>,
+        select: fn(&mut Self, T, &mut Context<Self>),
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<T> {
+        let view = cx.weak_entity();
+        button
+            .dropdown_caret(true)
+            .dropdown_menu(move |mut menu, _, _| {
+                menu = menu.scrollable(true).max_h(px(340.));
+                for (label, value, current) in &choices {
+                    let view = view.clone();
+                    let value = value.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label.clone())
+                            .checked(*current)
+                            .on_click(move |_, _, cx| {
+                                _ = view.update(cx, |view, cx| select(view, value.clone(), cx));
+                            }),
+                    );
+                }
+                menu
+            })
+    }
+}
+
+impl Render for LibraryBrowser {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .size_full()
+            .bg(self.palette.content)
+            .font_family(cx.theme().font_family.clone())
+            .text_size(px(14.))
+            .text_color(self.palette.text)
+            .child(self.top_bar(cx))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_stretch()
+                    .child(self.sidebar(cx))
+                    .child(self.detail(cx)),
+            )
+    }
+}
+
+fn icon(name: IconName, color: Hsla, size: f32) -> Icon {
+    Icon::new(name).with_size(px(size)).text_color(color)
+}
+
+fn dot(color: Hsla) -> Div {
+    div().flex_shrink_0().size(px(7.)).rounded_full().bg(color)
+}
