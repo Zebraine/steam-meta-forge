@@ -4,7 +4,9 @@ use gpui_kit::{
     component::{
         Disableable, IconName,
         button::{Button, ButtonVariants},
-        h_flex, v_flex,
+        h_flex,
+        tooltip::Tooltip,
+        v_flex,
     },
     prelude::FluentBuilder,
     *,
@@ -153,12 +155,37 @@ impl LibraryBrowser {
                     let comparison = references.iter().find(|item| item.label == field.label);
                     let steam = comparison.and_then(|item| item.original.as_deref());
                     let differs = comparison.is_some_and(|item| item.original != item.effective);
-                    let fields = row()
-                        .child(
-                            label()
-                                .text_color(if modified || differs { p.blue } else { p.text })
-                                .child(field.label),
+                    let field_label = if company_role(&path).is_some() {
+                        let company_scope = self.strings.company_scope;
+                        let info = div()
+                            .id(("company-scope-info", index))
+                            .p(px(2.))
+                            .rounded(px(4.))
+                            .hover(move |s| s.bg(p.panel))
+                            .child(icon(IconName::Info, p.secondary, 14.))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(company_scope).build(window, cx)
+                            });
+                        label().child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .whitespace_nowrap()
+                                .child(field.label)
+                                .child(info),
                         )
+                    } else {
+                        label().child(field.label)
+                    };
+                    row()
+                        .border_t_1()
+                        .border_color(p.border)
+                        .when(modified || differs, |s| s.bg(p.accent.opacity(0.08)))
+                        .child(field_label.text_color(if modified || differs {
+                            p.blue
+                        } else {
+                            p.text
+                        }))
                         .child(reference().child(display(steam)))
                         .child(input.input(field.label, p))
                         .child(
@@ -169,22 +196,7 @@ impl LibraryBrowser {
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     view.revert_metadata(&path, Revert::Field(index), window, cx);
                                 })),
-                        );
-                    v_flex()
-                        .border_t_1()
-                        .border_color(p.border)
-                        .when(modified || differs, |s| s.bg(p.accent.opacity(0.08)))
-                        .child(fields)
-                        .when(company_role(&path).is_some(), |row| {
-                            row.child(
-                                div()
-                                    .px(px(14.))
-                                    .pb(px(8.))
-                                    .text_size(px(12.))
-                                    .text_color(p.secondary)
-                                    .child(self.strings.company_scope),
-                            )
-                        })
+                        )
                 },
             ))
             .child(
@@ -196,29 +208,6 @@ impl LibraryBrowser {
             );
         v_flex()
             .gap(px(12.))
-            .child(
-                h_flex()
-                    .items_start()
-                    .gap(px(9.))
-                    .rounded(px(6.))
-                    .px(px(14.))
-                    .py(px(10.))
-                    .bg(p.accent.opacity(0.08))
-                    .child(icon(IconName::Info, p.blue, 16.))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(4.))
-                            .text_size(px(13.))
-                            .child(self.strings.metadata_scope)
-                            .child(
-                                div()
-                                    .text_color(p.secondary)
-                                    .child(self.strings.company_source),
-                            ),
-                    ),
-            )
             .child(self.metadata_toolbar(detail, cx))
             .children(self.feedback())
             .when(detail.patch.as_ref().is_some_and(|app| !app.enabled), |s| {

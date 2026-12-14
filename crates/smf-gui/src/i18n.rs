@@ -281,8 +281,6 @@ strings! {
     original_release: "Original Release", "最初发行日期";
     details: "App details", "应用详情";
     localized_names: "Localized names", "本地化名称";
-    metadata_scope: "Steam Library uses local values for Name, Localized Names, Sort As, Release Dates, Type, Controller Support and Launch Menu.", "Steam 游戏库直接使用本地的名称、本地化名称、排序名称、发行日期、类型、控制器支持与启动菜单。";
-    company_source: "Steam Game Details gets Developer and Publisher from Valve’s online store API (LibraryAppDetails).", "Steam 在线「游戏信息」面板从 Valve 商店接口（LibraryAppDetails）获取开发商和发行商。";
     company_scope: "Local VDF only · Steam Game Details fetches online", "仅本地 VDF · Steam 在线游戏信息由商店接口拉取";
     localized_hint: "Steam uses the matching localized name for your client language before falling back to Name.", "Steam 客户端会优先显示对应语言的本地化名称。中文 Steam 下改名请同时修改或移除 schinese。";
     language_code: "Language", "语言代码";
@@ -519,14 +517,9 @@ mod tests {
 
     #[test]
     fn metadata_hints_explain_local_and_online_sources_in_both_languages() {
-        for s in [&EN, &ZH] {
-            assert!(s.metadata_scope.contains(s.name));
-            assert!(s.metadata_scope.contains(s.launch_menu));
-            assert!(s.company_source.contains("LibraryAppDetails"));
-            assert!(
-                s.company_source.contains(s.developer) && s.company_source.contains(s.publisher)
-            );
-            assert!(s.company_scope.contains("VDF"));
+        for (s, local, online) in [(&EN, "Local VDF", "online"), (&ZH, "本地 VDF", "在线")] {
+            assert!(s.company_scope.contains(local));
+            assert!(s.company_scope.contains(online));
         }
         assert!(EN.localized_hint.contains("client language"));
         assert!(ZH.localized_hint.contains("schinese"));
