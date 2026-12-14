@@ -1,0 +1,206 @@
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
+
+use serde::Serialize;
+
+use crate::{
+    CoreError, PatchSet, SteamLibraryIndex, V42Store, VdfValue, metadata::company, resolve_app_icon,
+};
+
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PatchState {
+    None,
+    Enabled,
+    Disabled,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct AppCatalogEntry {
+    pub appid: u32,
+    pub shard: u8,
+    pub name: Option<String>,
+    pub localized_name: Option<String>,
+    pub sort_as: Option<String>,
+    pub app_type: Option<String>,
+    pub developer: Option<String>,
+    pub publisher: Option<String>,
+    pub oslist: Option<String>,
+    pub icon_path: Option<PathBuf>,
+    pub installed: bool,
+    pub size_on_disk: Option<u64>,
+    pub patch_state: PatchState,
+    pub patch_op_count: usize,
+}
+
+impl AppCatalogEntry {
+    pub fn display_name(&self) -> Option<&str> {
+        self.localized_name.as_deref().or(self.name.as_deref())
+    }
+
+    fn matches_query(&self, query: &str) -> bool {
+        self.appid.to_string().contains(query)
+            || [
+                &self.name,
+                &self.localized_name,
+                &self.sort_as,
+                &self.developer,
+                &self.publisher,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|s| s.to_lowercase().contains(query))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CatalogSort {
+    NameAsc,
+    #[default]
+    AppIdAsc,
+    ModifiedFirst,
+    InstalledFirst,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CatalogFilter {
+    pub query: Option<String>,
+    pub app_type: Option<String>,
+    pub installed_only: bool,
+    pub modified_only: bool,
+    pub sort_by: CatalogSort,
+}
+
+#[derive(Clone, Debug)]
+pub struct AppCatalog {
+    // AppID order is invariant. Sorting a filtered view never changes this vector.
+    entries: Vec<AppCatalogEntry>,
+}
+
+impl AppCatalog {
+    pub fn load(
+        store: &V42Store,
+        patches: &PatchSet,
+        library: Option<&SteamLibraryIndex>,
+        librarycache_dir: Option<&Path>,
+        preferred_langs: &[&str],
+    ) -> Result<Self, CoreError> {
+        patches.validate()?;
+        let mut entries = Vec::new();
+        for shard in store.list_shards_present() {
+            let source = store.load_shard(shard)?;
+            entries.reserve(source.entries().len());
+            for app in source.entries() {
+                let appid = app.appid;
+                let Some(vdf) = source.parse_app(appid)? else {
+                    continue;
+                };
+                // Project only list fields. Full launch entries and artwork belong to detail.
+                let common = vdf
+                    .get_path(&["appinfo", "common"])
+                    .and_then(VdfValue::as_map);
+                let text = |key| common?.get(key)?.as_str();
+                let names = common
+                    .and_then(|m| m.get("name_localized"))
+                    .and_then(VdfValue::as_map);
+                let localized_name = preferred_langs
+                    .iter()
+                    .find_map(|lang| names?.get_ignore_ascii_case(lang)?.as_str());
+                let size_on_disk = library.and_then(|index| index.size_on_disk(appid));
+                entries.push(AppCatalogEntry {
+                    appid,
+                    shard,
+                    name: text("name").map(str::to_owned),
+                    localized_name: localized_name.map(str::to_owned),
+                    sort_as: text("sort_as").map(str::to_owned),
+                    app_type: text("type").map(str::to_owned),
+                    developer: company(&vdf, "developer").map(str::to_owned),
+                    publisher: company(&vdf, "publisher").map(str::to_owned),
+                    oslist: text("oslist").map(str::to_owned),
+                    icon_path: librarycache_dir
+                        .and_then(|dir| resolve_app_icon(dir, appid, text("icon"))),
+                    installed: size_on_disk.is_some(),
+                    size_on_disk,
+                    patch_state: PatchState::None,
+                    patch_op_count: 0,
+                });
+            }
+        }
+        entries.sort_unstable_by_key(|e| e.appid);
+        let mut catalog = Self { entries };
+        catalog.refresh_patch_states(patches);
+        Ok(catalog)
+    }
+
+    pub fn entries(&self) -> &[AppCatalogEntry] {
+        &self.entries
+    }
+
+    pub fn filter(&self, filter: &CatalogFilter) -> Vec<&AppCatalogEntry> {
+        let query = filter
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_lowercase);
+        let mut entries: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|e| {
+                (!filter.installed_only || e.installed)
+                    && (!filter.modified_only || e.patch_state != PatchState::None)
+                    && filter.app_type.as_ref().is_none_or(|t| {
+                        e.app_type
+                            .as_ref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(t))
+                    })
+                    && query.as_ref().is_none_or(|q| e.matches_query(q))
+            })
+            .collect();
+        // Stable sorts retain AppID order within each group.
+        match filter.sort_by {
+            CatalogSort::AppIdAsc => {}
+            CatalogSort::NameAsc => entries.sort_by_cached_key(|e| {
+                let name = e.display_name();
+                (name.is_none(), name.unwrap_or_default().to_lowercase())
+            }),
+            CatalogSort::ModifiedFirst => {
+                entries.sort_by_key(|e| e.patch_state == PatchState::None)
+            }
+            CatalogSort::InstalledFirst => entries.sort_by_key(|e| !e.installed),
+        }
+        entries
+    }
+
+    pub fn refresh_patch_states(&mut self, patches: &PatchSet) {
+        // Merge the two ordered sequences once, including patches for absent apps.
+        let mut pending = patches.apps.iter().peekable();
+        for entry in &mut self.entries {
+            while pending.next_if(|&(&id, _)| id < entry.appid).is_some() {}
+            let (state, count) = match pending.next_if(|&(&id, _)| id == entry.appid) {
+                Some((_, patch)) => (
+                    if patch.enabled {
+                        PatchState::Enabled
+                    } else {
+                        PatchState::Disabled
+                    },
+                    patch.ops.len(),
+                ),
+                None => (PatchState::None, 0),
+            };
+            entry.patch_state = state;
+            entry.patch_op_count = count;
+        }
+    }
+
+    pub fn distinct_app_types(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter_map(|e| e.app_type.as_deref())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+}

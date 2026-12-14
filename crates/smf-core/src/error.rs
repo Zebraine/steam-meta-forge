@@ -22,4 +22,18 @@ pub enum CoreError {
     BackupNotFound(PathBuf),
     #[error("Steam appinfo directory not found")]
     SteamNotFound,
+    #[error("invalid text VDF: {0}")]
+    InvalidTextVdf(String),
+    #[error("invalid profile ID: {0:?}")]
+    InvalidProfileId(String),
+    #[error("profile not found: {0}")]
+    ProfileNotFound(String),
+    #[error("profile already exists: {0}")]
+    ProfileAlreadyExists(String),
+    #[error("cannot delete profile: {0}")]
+    CannotDeleteProfile(String),
+    #[error("unsupported config schema version {version}")]
+    UnsupportedConfigSchema { version: u32 },
+    #[error("invalid backup ID: {0:?}")]
+    InvalidBackupId(String),
 }

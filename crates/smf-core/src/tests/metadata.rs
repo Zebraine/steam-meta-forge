@@ -16,8 +16,19 @@ fn common_fields_dates_and_company_fallbacks() {
         ("oslist", "linux,windows"),
         ("original_release_date", "901"),
         ("icon", "image"),
+        ("controller_support", "full"),
+        ("ReleaseState", "released"),
+        ("parent", "4000000000"),
     ] {
         vdf.set_path(&["appinfo", "common", key], text(value))
+            .unwrap();
+    }
+    for (lang, value) in [
+        ("schinese", text("测试")),
+        ("english", text("Test")),
+        ("invalid", VdfValue::Int32(0)),
+    ] {
+        vdf.set_path(&["appinfo", "common", "name_localized", lang], value)
             .unwrap();
     }
     vdf.set_path(
@@ -50,9 +61,22 @@ fn common_fields_dates_and_company_fallbacks() {
             original_release_date: Some(901),
             installdir: Some("Games".into()),
             icon: Some("image".into()),
+            controller_support: Some("full".into()),
+            release_state: Some("released".into()),
+            parent_appid: Some(4000000000),
+            localized_names: [
+                ("english".into(), "Test".into()),
+                ("schinese".into(), "测试".into())
+            ]
+            .into(),
             launch_entries: Vec::new(),
         }
     );
+    for (id, expected) in [(123, Some(123)), (-1, None)] {
+        vdf.set_path(&["appinfo", "common", "parent"], VdfValue::Int32(id))
+            .unwrap();
+        assert_eq!(extract_metadata(1, &vdf).parent_appid, expected);
+    }
     vdf.remove_path(&["appinfo", "extended"]);
     assert_eq!(
         extract_metadata(1, &vdf).developer.as_deref(),

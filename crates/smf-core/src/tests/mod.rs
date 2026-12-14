@@ -1,7 +1,11 @@
+mod assets;
+mod catalog;
 mod metadata;
 mod patch;
 mod persistence;
 mod planning;
+mod profile;
+mod workspace;
 
 use std::fs;
 

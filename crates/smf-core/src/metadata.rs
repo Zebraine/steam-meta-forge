@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use smf_vdf::{VdfMap, VdfValue};
 
@@ -25,6 +27,7 @@ pub struct LaunchEntry {
 pub struct AppMetadataView {
     pub appid: u32,
     pub name: Option<String>,
+    pub localized_names: BTreeMap<String, String>,
     pub sort_as: Option<String>,
     pub app_type: Option<String>,
     pub developer: Option<String>,
@@ -34,7 +37,31 @@ pub struct AppMetadataView {
     pub original_release_date: Option<i32>,
     pub installdir: Option<String>,
     pub icon: Option<String>,
+    pub controller_support: Option<String>,
+    pub release_state: Option<String>,
+    pub parent_appid: Option<u32>,
     pub launch_entries: Vec<LaunchEntry>,
+}
+
+pub(crate) fn company<'a>(vdf: &'a VdfMap, role: &str) -> Option<&'a str> {
+    let common = |key| vdf.get_path(&["appinfo", "common", key]);
+    vdf.get_path(&["appinfo", "extended", role])
+        .and_then(VdfValue::as_str)
+        .or_else(|| common(role)?.as_str())
+        .or_else(|| {
+            common("associations")?
+                .as_map()?
+                .entries()
+                .iter()
+                .find_map(|(_, item)| {
+                    let item = item.as_map()?;
+                    if item.get("type")?.as_str()? == role {
+                        item.get("name")?.as_str()
+                    } else {
+                        None
+                    }
+                })
+        })
 }
 
 pub fn extract_metadata(appid: u32, vdf: &VdfMap) -> AppMetadataView {
@@ -44,33 +71,24 @@ pub fn extract_metadata(appid: u32, vdf: &VdfMap) -> AppMetadataView {
         let value = common(key)?;
         value.as_i32().or_else(|| value.as_str()?.parse().ok())
     };
-    let company = |role| {
-        vdf.get_path(&["appinfo", "extended", role])
-            .and_then(VdfValue::as_str)
-            .map(str::to_owned)
-            .or_else(|| text(role))
-            .or_else(|| {
-                common("associations")?
-                    .as_map()?
-                    .entries()
-                    .iter()
-                    .find_map(|(_, item)| {
-                        let item = item.as_map()?;
-                        if item.get("type")?.as_str()? == role {
-                            item.get("name")?.as_str().map(str::to_owned)
-                        } else {
-                            None
-                        }
-                    })
-            })
-    };
+    let mut localized_names = BTreeMap::new();
+    if let Some(names) = common("name_localized").and_then(VdfValue::as_map) {
+        for (lang, value) in names.entries() {
+            if let Some(name) = value.as_str() {
+                localized_names
+                    .entry(lang.clone())
+                    .or_insert_with(|| name.to_owned());
+            }
+        }
+    }
     AppMetadataView {
         appid,
         name: text("name"),
+        localized_names,
         sort_as: text("sort_as"),
         app_type: text("type"),
-        developer: company("developer"),
-        publisher: company("publisher"),
+        developer: company(vdf, "developer").map(str::to_owned),
+        publisher: company(vdf, "publisher").map(str::to_owned),
         oslist: text("oslist"),
         steam_release_date: date("steam_release_date"),
         original_release_date: date("original_release_date"),
@@ -79,6 +97,13 @@ pub fn extract_metadata(appid: u32, vdf: &VdfMap) -> AppMetadataView {
             .and_then(VdfValue::as_str)
             .map(str::to_owned),
         icon: text("icon"),
+        controller_support: text("controller_support"),
+        release_state: text("ReleaseState"),
+        parent_appid: common("parent").and_then(|value| match value {
+            VdfValue::Int32(id) => u32::try_from(*id).ok(),
+            VdfValue::String(id) => id.parse().ok(),
+            _ => None,
+        }),
         launch_entries: extract_launch_entries(vdf),
     }
 }
