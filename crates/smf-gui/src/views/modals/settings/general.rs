@@ -215,21 +215,12 @@ impl LibraryBrowser {
         label: &'static str,
         invalid: bool,
     ) -> Div {
-        div()
-            .flex_1()
-            .min_w_0()
-            .rounded(px(5.))
-            .border_1()
-            .border_color(if invalid {
-                self.palette.error
-            } else {
-                self.palette.border
-            })
-            .child(
-                Input::new(field)
-                    .aria_label(label)
-                    .small()
-                    .bg(self.palette.input),
-            )
+        div().flex_1().min_w_0().child(
+            Input::new(field)
+                .aria_label(label)
+                .small()
+                .bg(self.palette.input)
+                .when(invalid, |input| input.border_color(self.palette.error)),
+        )
     }
 }

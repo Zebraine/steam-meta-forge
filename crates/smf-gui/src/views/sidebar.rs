@@ -36,6 +36,12 @@ impl LibraryBrowser {
                 .gap(px(6.))
                 .cursor_pointer()
                 .rounded(px(4.))
+                .border_1()
+                .border_color(if selected {
+                    p.accent.opacity(0.5)
+                } else {
+                    p.input_border.opacity(0.75)
+                })
                 .text_size(px(13.))
                 .bg(if selected { p.selected } else { p.panel })
                 .text_color(if selected { p.blue } else { p.secondary })

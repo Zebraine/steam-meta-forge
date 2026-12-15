@@ -143,7 +143,7 @@ impl LibraryBrowser {
                     .when(recording, |b| b.primary())
                     .when(!recording, |b| {
                         b.tooltip(s.record_shortcut)
-                            .border_color(p.border)
+                            .border_color(p.input_border)
                             .when(warning.is_some(), |b| {
                                 b.border_color(p.warning).bg(p.warning.opacity(0.1))
                             })

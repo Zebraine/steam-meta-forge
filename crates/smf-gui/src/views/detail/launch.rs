@@ -359,9 +359,9 @@ impl LibraryBrowser {
             .gap(px(4.))
             .px(px(6.))
             .py(px(3.))
-            .rounded(px(6.))
+            .rounded(px(4.))
             .border_1()
-            .border_color(p.border)
+            .border_color(p.input_border)
             .bg(p.input)
             .children(pills)
             .child(

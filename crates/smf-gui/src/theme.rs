@@ -65,6 +65,7 @@ pub struct ThemePalette {
     pub card: Hsla,
     pub panel: Hsla,
     pub input: Hsla,
+    pub input_border: Hsla,
     pub hover: Hsla,
     pub selected: Hsla,
     pub accent: Hsla,
@@ -110,6 +111,29 @@ fn readable(background: Hsla, preferred: Hsla) -> Hsla {
     } else {
         Hsla::white()
     }
+}
+
+// Keep the original shade if possible. Custom themes can have nearly identical
+// colors, so try neutral tints if the palette alone cannot separate the surfaces.
+fn distinct_color(base: Hsla, tint: Hsla, fallback: Hsla, against: &[(Hsla, f32)]) -> Hsla {
+    let distinct = |color| {
+        against
+            .iter()
+            .all(|&(surface, minimum)| contrast(color, surface) >= minimum)
+    };
+    if distinct(base) {
+        return base;
+    }
+    for target in [tint, fallback, Hsla::black(), Hsla::white()] {
+        for step in 1..=20 {
+            let candidate = mix(base, target, step as f32 / 20.);
+            if distinct(candidate) {
+                return candidate;
+            }
+        }
+    }
+    // Conflicting custom surfaces may have no common solution.
+    fallback
 }
 
 // Retain as much of the chosen hue as possible while keeping smaller
@@ -199,14 +223,45 @@ impl ThemePalette {
         let steam = appearance == ThemeAppearance::Dark
             && colors == base_colors(ThemePreset::Steam, ThemeAppearance::Dark);
         let light = appearance == ThemeAppearance::Light;
-        let (panel, input) = if light {
-            (mix(card, sidebar, 0.42), mix(card, Hsla::white(), 0.72))
-        } else {
-            (
-                legible_tint(card, text, text, 0.055),
-                mix(content, Hsla::black(), 0.30),
+        let control_surface = |base, tint, minimum| {
+            distinct_color(
+                base,
+                tint,
+                readable(text, card),
+                &[(card, minimum), (text, 4.5)],
             )
         };
+        let (panel, input) = if steam {
+            (rgb(0x2a3038).into(), rgb(0x161a20).into())
+        } else if light {
+            // Near-white cards have too little headroom for a lighter input.
+            let input = if luminance(card) > 0.92 {
+                mix(card, content, 0.45)
+            } else {
+                mix(card, Hsla::white(), 0.78)
+            };
+            (
+                control_surface(mix(card, sidebar, 0.42), border, 1.07),
+                control_surface(input, border, 1.05),
+            )
+        } else {
+            // A lighter panel can leave too little contrast for text (Solarized).
+            (
+                control_surface(mix(card, text, 0.055), Hsla::black(), 1.07),
+                control_surface(mix(content, Hsla::black(), 0.30), Hsla::black(), 1.05),
+            )
+        };
+        let search = if steam {
+            rgb(0x21262e).into()
+        } else {
+            mix(sidebar, card, 0.55)
+        };
+        let border_surfaces: &[_] = if light {
+            &[(input, 2.1), (card, 2.1), (panel, 2.1), (search, 2.1)]
+        } else {
+            &[(input, 2.2), (card, 1.75), (panel, 1.55)]
+        };
+        let input_border = distinct_color(border, secondary, readable(card, text), border_surfaces);
         let hover = legible_tint(panel, accent, text, if light { 0.08 } else { 0.10 });
         let selected = legible_tint(sidebar, accent, text, if light { 0.17 } else { 0.26 });
 
@@ -257,19 +312,17 @@ impl ThemePalette {
             error,
             panel,
             input,
+            input_border,
             hover,
             selected,
             blue,
             enabled,
             stopped,
-            search: mix(sidebar, card, 0.55),
+            search,
             muted: mix(content, secondary, 0.72),
             hero: mix(sidebar, accent, 0.36),
         };
         if steam {
-            palette.search = rgb(0x21262e).into();
-            palette.panel = rgb(0x2a3038).into();
-            palette.input = rgb(0x161a20).into();
             palette.hover = rgb(0x2b3544).into();
             palette.selected = rgb(0x2f4b6e).into();
             palette.blue = rgb(0x66c0f4).into();
@@ -346,7 +399,8 @@ impl ThemePalette {
         colors.button_primary_hover = colors.primary_hover;
         colors.button_primary_active = colors.primary_active;
         colors.button_primary_foreground = colors.primary_foreground;
-        colors.input = self.input;
+        // GPUI uses this token for control borders. Views set the fill separately.
+        colors.input = self.input_border;
         colors.selection = self.accent.opacity(0.35);
         colors.caret = self.blue;
         colors.link = self.blue;
@@ -383,6 +437,16 @@ mod tests {
             [0x171a21, 0x1b2838, 0x1e2329, 0x232931, 0x1a9fff].map(|hex| rgb(hex).into())
         );
         assert_eq!(p.selected, rgb(0x2f4b6e).into());
+        assert_eq!(
+            [
+                p.panel, p.input, p.search, p.hover, p.blue, p.muted, p.enabled, p.stopped, p.hero
+            ],
+            [
+                0x2a3038, 0x161a20, 0x21262e, 0x2b3544, 0x66c0f4, 0x636d78, 0xa4d007, 0x89ab9b,
+                0x285579,
+            ]
+            .map(|hex| rgb(hex).into())
+        );
         assert!(p.top.l < p.content.l && p.content.l < p.panel.l);
         assert!(p.text.l > p.secondary.l && p.secondary.l > p.muted.l);
         assert_ne!(p.enabled, p.installed);
@@ -390,6 +454,34 @@ mod tests {
     }
 
     const MODES: [ThemeAppearance; 2] = [ThemeAppearance::Dark, ThemeAppearance::Light];
+
+    fn assert_control_contrast(preset: ThemePreset, p: ThemePalette) {
+        let check = |label: &str, fg, bg, minimum| {
+            let ratio = contrast(fg, bg);
+            assert!(
+                ratio >= minimum,
+                "{preset:?} {:?} {label}: {ratio} < {minimum}",
+                p.appearance
+            );
+        };
+        check("input/card", p.input, p.card, 1.05);
+        check("panel/card", p.panel, p.card, 1.07);
+        check("text/input", p.text, p.input, 4.5);
+        check("text/panel", p.text, p.panel, 4.5);
+        match p.appearance {
+            ThemeAppearance::Light => {
+                check("border/input", p.input_border, p.input, 2.0);
+                check("border/card", p.input_border, p.card, 2.0);
+                check("border/panel", p.input_border, p.panel, 2.0);
+                check("border/search", p.input_border, p.search, 2.0);
+            }
+            ThemeAppearance::Dark => {
+                check("border/input", p.input_border, p.input, 2.2);
+                check("border/card", p.input_border, p.card, 1.75);
+                check("border/panel", p.input_border, p.panel, 1.55);
+            }
+        }
+    }
 
     #[test]
     fn built_in_palettes_meet_wcag_aa_for_text_and_primary_controls() {
@@ -402,14 +494,13 @@ mod tests {
                 });
                 let mut colors = ThemeColor::default();
                 p.apply_colors(&mut colors);
+                assert_control_contrast(preset, p);
                 let primary_fg = colors.button_primary_foreground;
                 for (label, fg, bg) in [
                     ("text/top", p.text, p.top),
                     ("text/sidebar", p.text, p.sidebar),
                     ("text/content", p.text, p.content),
                     ("text/card", p.text, p.card),
-                    ("text/panel", p.text, p.panel),
-                    ("text/input", p.text, p.input),
                     ("text/hover", p.text, p.hover),
                     ("text/selected", p.text, p.selected),
                     ("blue/card", p.blue, p.card),
@@ -428,10 +519,16 @@ mod tests {
                 match appearance {
                     ThemeAppearance::Dark => {
                         assert!(luminance(p.input) < luminance(p.content));
-                        assert!(luminance(p.panel) > luminance(p.card));
+                        let can_lighten_panel = contrast(p.text, p.card) >= 4.5 * 1.07;
+                        assert_eq!(luminance(p.panel) > luminance(p.card), can_lighten_panel);
                     }
                     ThemeAppearance::Light => {
-                        assert!(luminance(p.input) >= luminance(p.card));
+                        if luminance(p.card) > 0.92 {
+                            assert!(luminance(p.input) < luminance(p.card));
+                        } else {
+                            assert!(luminance(p.input) > luminance(p.card));
+                            assert!(contrast(p.input, p.card) >= 1.06);
+                        }
                         for label in [p.blue, p.enabled, p.stopped] {
                             for surface in
                                 [p.top, p.sidebar, p.content, p.card, p.hover, p.selected]
@@ -445,6 +542,26 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn custom_controls_stay_distinct_with_faint_borders_and_secondary_colors() {
+        for (appearance, card, border) in [
+            (ThemeAppearance::Light, "#ffffff", "#fafafa"),
+            (ThemeAppearance::Dark, "#101010", "#141414"),
+        ] {
+            let p = ThemePalette::from_settings(&ThemeSettings {
+                preset: ThemePreset::Custom,
+                appearance,
+                custom: CustomThemeColors {
+                    card: Some(card.into()),
+                    border: Some(border.into()),
+                    secondary: Some(border.into()),
+                    ..Default::default()
+                },
+            });
+            assert_control_contrast(ThemePreset::Custom, p);
         }
     }
 
@@ -546,7 +663,8 @@ mod tests {
         let p = ThemePalette::from_settings(&ThemeSettings::default());
         let mut colors = ThemeColor::default();
         p.apply_colors(&mut colors);
-        assert_eq!(colors.input, p.input);
+        assert_eq!(colors.input, p.input_border);
+        assert_ne!(colors.input, p.input);
         assert_eq!(colors.list_active, p.selected);
         assert_eq!(colors.button_hover, p.hover);
         assert_eq!(colors.popover, p.card);
