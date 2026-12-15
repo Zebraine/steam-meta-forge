@@ -1,0 +1,157 @@
+name: Release
+
+"on":
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to build and publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: Build (${{ matrix.asset_suffix }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            asset_suffix: linux-amd64
+            archive: tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset_suffix: linux-arm64
+            archive: tar.gz
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            asset_suffix: macos-amd64
+            archive: tar.gz
+          - os: macos-15
+            target: aarch64-apple-darwin
+            asset_suffix: macos-arm64
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset_suffix: windows-amd64
+            archive: zip
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            asset_suffix: windows-arm64
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Install Linux GPUI build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config cmake libfontconfig1-dev libfreetype-dev libvulkan-dev \
+            libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev libxcb-xkb-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binaries
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin smf --bin smf-gui
+
+      - name: Package tar.gz archive
+        id: package_unix
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="steam-meta-forge-${RELEASE_TAG}-${{ matrix.asset_suffix }}"
+          stage="dist/${base}"
+          mkdir -p "${stage}"
+          cp "target/${{ matrix.target }}/release/smf" "${stage}/"
+          cp "target/${{ matrix.target }}/release/smf-gui" "${stage}/"
+          cp LICENSE README.md README.zh-CN.md "${stage}/"
+          tar -czf "dist/${base}.tar.gz" -C dist "${base}"
+          echo "archive=${base}.tar.gz" >> "${GITHUB_OUTPUT}"
+
+      - name: Package zip archive
+        id: package_windows
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $base = "steam-meta-forge-$($env:RELEASE_TAG)-${{ matrix.asset_suffix }}"
+          $stage = Join-Path "dist" $base
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/smf.exe" $stage
+          Copy-Item "target/${{ matrix.target }}/release/smf-gui.exe" $stage
+          Copy-Item "LICENSE", "README.md", "README.zh-CN.md" $stage
+          $archivePath = Join-Path "dist" "$base.zip"
+          Compress-Archive -Path $stage -DestinationPath $archivePath -Force
+          "archive=$base.zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.asset_suffix }}
+          path: dist/${{ steps.package_unix.outputs.archive || steps.package_windows.outputs.archive }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Download built archives
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Verify release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -la artifacts/
+          count=$(find artifacts -maxdepth 1 -type f | wc -l)
+          if [[ "${count}" -ne 6 ]]; then
+            echo "::error::Expected 6 release archives, found ${count}."
+            exit 1
+          fi
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" artifacts/* --clobber
+          else
+            gh release create "${RELEASE_TAG}" artifacts/* \
+              --title "Steam Meta Forge ${RELEASE_TAG}" \
+              --generate-notes
+          fi
