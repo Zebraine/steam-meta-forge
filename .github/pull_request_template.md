@@ -26,7 +26,6 @@
 
 ## Safety & Policy Checks
 
-- [ ] No real Steam `.vdf` files or cache dumps are committed.
-- [ ] No `.local-docs/` files or temporary artifacts are committed.
+- [ ] No real Steam `.vdf` files, personal cache dumps, or temporary artifacts are committed.
 - [ ] Lossless VDF round trips, atomic writes, and backup guarantees are preserved where applicable.
 - [ ] This contribution is compatible with `GPL-3.0-or-later`.
