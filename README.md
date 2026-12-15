@@ -28,7 +28,9 @@ Customize game titles, localized names, sorting names, developers, publishers, l
 
 Launch `smf-gui` to auto-detect your Steam installation, edit your library, and click **Apply** once Steam is closed.
 
-![Steam Meta Forge GUI](docs/assets/smf-gui.png)
+![Steam Meta Forge GUI (English)](docs/assets/smf-gui-en.png)
+
+![Steam Meta Forge GUI (Chinese)](docs/assets/smf-gui-zh.png)
 
 ### CLI
 

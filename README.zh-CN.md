@@ -28,7 +28,9 @@
 
 直接运行 `smf-gui` 即可自动识别本机 Steam，编辑完成后在关闭 Steam 的状态下点击 **应用** 写入。
 
-![Steam Meta Forge 界面截图](docs/assets/smf-gui.png)
+![Steam Meta Forge 界面截图（中文）](docs/assets/smf-gui-zh.png)
+
+![Steam Meta Forge 界面截图（英文）](docs/assets/smf-gui-en.png)
 
 ### CLI
 
