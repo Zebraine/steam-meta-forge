@@ -8,8 +8,18 @@ use super::Sandbox;
 #[test]
 fn selected_account_preview_diff_silent_apply_and_combined_restore() {
     let s = Sandbox::with_options(&["--config-dir", "settings"]);
-    let grid = s.steam_root().join("userdata/22/config/grid");
-    let other = s.steam_root().join("userdata/11/config/grid");
+    let grid = s
+        .steam_root()
+        .join("userdata")
+        .join("22")
+        .join("config")
+        .join("grid");
+    let other = s
+        .steam_root()
+        .join("userdata")
+        .join("11")
+        .join("config")
+        .join("grid");
     fs::create_dir_all(&grid).unwrap();
     fs::create_dir_all(&other).unwrap();
     fs::write(grid.join("286p.jpg"), b"old capsule").unwrap();
@@ -33,9 +43,15 @@ fn selected_account_preview_diff_silent_apply_and_combined_restore() {
     assert_eq!(edit["patch"]["action"], "set");
     assert_eq!(edit["patch"]["width"], 7);
     assert!(
-        !fs::read_to_string(s.home.path().join("settings/profiles/default.json"))
-            .unwrap()
-            .contains("my-art")
+        !fs::read_to_string(
+            s.home
+                .path()
+                .join("settings")
+                .join("profiles")
+                .join("default.json"),
+        )
+        .unwrap()
+        .contains("my-art")
     );
     let list = s.json(&["artwork", "list", "286"]);
     assert_eq!(list.as_array().unwrap().len(), 5);
@@ -115,13 +131,13 @@ fn zip_import_and_clear_revert_work_offline_and_with_selected_profiles() {
     s.ok(&["profile", "export", "default", "portable.smf.zip"]);
     s.ok(&["artwork", "revert", "286", "hero"]);
     assert_eq!(s.json(&["patch", "list"]), json!([]));
-    let assets = s.home.path().join("settings/artwork");
+    let assets = s.home.path().join("settings").join("artwork");
     assert_eq!(fs::read_dir(&assets).unwrap().count(), 0);
     s.ok(&["profile", "import", "portable.smf.zip", "portable"]);
     assert_eq!(fs::read_dir(&assets).unwrap().count(), 1);
-    let user = s.steam_root().join("userdata/88");
+    let user = s.steam_root().join("userdata").join("88");
     fs::create_dir_all(&user).unwrap();
-    let path = user.join("config/grid/286_hero.png");
+    let path = user.join("config").join("grid").join("286_hero.png");
     let report = s.json(&["--profile", "portable", "apply", "--force"]);
     assert_eq!(report["artwork_changes"][0]["action"], "set");
     assert_eq!(report["touched_shards"], json!([]));

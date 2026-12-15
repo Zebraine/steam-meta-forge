@@ -1,4 +1,4 @@
-use std::fs;
+use std::{fs, path::PathBuf};
 
 use serde_json::{Value, json};
 use smf_core::{ProfileStore, VdfValue};
@@ -68,7 +68,10 @@ fn icon_override_is_portable_and_applies_without_a_steam_account() {
     let s = library();
     let live = s
         .steam_root()
-        .join("appcache/librarycache/286/original.jpg");
+        .join("appcache")
+        .join("librarycache")
+        .join("286")
+        .join("original.jpg");
     let original = b"steam's cached icon";
     fs::write(&live, original).unwrap();
     let source = s.home.path().join("icon.png");
@@ -77,7 +80,9 @@ fn icon_override_is_portable_and_applies_without_a_steam_account() {
     fs::remove_file(source).unwrap();
     assert_eq!(edit["patch"]["format"], "jpg");
     let hash = edit["patch"]["sha256"].as_str().unwrap();
-    let relative = format!("settings/artwork/{hash}.jpg");
+    let relative = PathBuf::from("settings")
+        .join("artwork")
+        .join(format!("{hash}.jpg"));
     let managed = s.home.path().join(&relative);
     let jpeg = fs::read(&managed).unwrap();
     assert_eq!(
@@ -91,13 +96,13 @@ fn icon_override_is_portable_and_applies_without_a_steam_account() {
     assert_eq!(icon["slot"], "icon");
     assert_eq!(icon["icon_hash"], "original");
     assert_eq!(icon["target_path"], json!(live));
-    assert_eq!(icon["effective_artwork"], relative);
+    assert_eq!(icon["effective_artwork"], json!(relative));
     assert_eq!(icon["profile_override"], edit["patch"]);
     assert_eq!(icon["pending"], true);
     let text = s.ok(&["artwork", "list", "286"]);
     assert!(text.contains("icon: set") && text.contains("original.jpg"));
     let row = &s.json(&["list", "--modified-only"])[0];
-    assert_eq!(row["icon_path"], relative);
+    assert_eq!(row["icon_path"], json!(relative));
     assert_eq!(row["patch_state"], "pending");
     let diff = s.json(&["diff"]);
     assert_eq!(diff["artwork_changes"][0]["target_path"], json!(live));
